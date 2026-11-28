@@ -630,6 +630,17 @@ test("Worker Form B: authenticates opaque public.sessions tokens via Bearer and 
   );
   assert.equal(expiredResp.status, 401);
 
+  // 4. Missing Hyperdrive/DB connectivity returns 503 so Fluxgate fails over to Go origin
+  const noDbApp = createApp({ now: () => now });
+  const noDbResp = await noDbApp.request(
+    "/api/agent-server/v1/nodes",
+    { headers: { Authorization: "Bearer opaque-valid-session-token" } },
+    {} as WorkerEnv,
+  );
+  assert.equal(noDbResp.status, 503);
+  const noDbBody = (await noDbResp.json()) as { error: string };
+  assert.equal(noDbBody.error, "database_unavailable");
+
   // 4. Suspended account opaque session token returns 403
   const suspendedResp = await app.request(
     "/api/agent-server/v1/nodes",
