@@ -19,6 +19,7 @@ import {
 import {
   OverlayError,
   ackEnrollment,
+  enrollUserDevice,
   exchangeJoinToken,
   getEnrollmentSignedConfig,
   getGatewaySignedConfig,
@@ -36,6 +37,7 @@ import {
   type DeviceSessionRequest,
   type ExchangeRequest,
   type SignedConfigAckRequest,
+  type UserEnrollRequest,
   type WorkerEnv,
 } from "./types.ts";
 
@@ -220,6 +222,20 @@ export function createApp(deps: AgentServerDeps = {}) {
     const gateways = await agentDeps.withClient!(c.env, (client) => listUserGateways(client as never, userId));
     c.header("Cache-Control", "no-store");
     return c.json({ gateways }, 200);
+  });
+
+  app.post("/api/overlay/v1/devices/enroll", async (c) => {
+    const userId = await authenticateAgentServerUser(c, agentDeps);
+    const body = await c.req.json<UserEnrollRequest>().catch(() => {
+      throw new OverlayError(400, "invalid_request", "Bad Request");
+    });
+    const signingCtx = await requireSigningContext(c.env);
+    const opts = serviceOptionsFromEnv(c.env);
+    const resp = await agentDeps.withClient!(c.env, (client) =>
+      enrollUserDevice(client as never, signingCtx, opts, userId, body),
+    );
+    c.header("Cache-Control", "no-store");
+    return c.json(resp, 200);
   });
 
   app.get("/api/agent-server/v1/status", (c) => handleGetAgentStatus(c, agentDeps));
