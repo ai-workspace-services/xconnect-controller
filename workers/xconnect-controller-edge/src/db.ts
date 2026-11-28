@@ -33,6 +33,7 @@ import {
   type DeviceSessionResponse,
   type ExchangeRequest,
   type ExchangeResponse,
+  type UserEnrollRequest,
   type GatewayPeer,
   type GatewaySignedConfig,
   type Network,
@@ -990,4 +991,181 @@ export async function listUserGateways(
     if (lastSeenAt) summary.last_seen_at = lastSeenAt;
     return summary;
   });
+}
+
+function normalizeWireGuardPublicKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const padded = trimmed.length % 4 === 0 ? trimmed : trimmed + "=".repeat(4 - (trimmed.length % 4));
+  try {
+    const bin = atob(padded);
+    if (bin.length !== 32) return null;
+    return btoa(bin);
+  } catch {
+    return null;
+  }
+}
+
+export async function enrollUserDevice(
+  client: Client,
+  signingCtx: SigningContext,
+  opts: ServiceOptions,
+  rawUserId: string,
+  req: UserEnrollRequest,
+  now = new Date(),
+): Promise<ExchangeResponse> {
+  const userId = rawUserId.trim();
+  const networkId = (req.network_id ?? "").trim();
+  const gatewayId = (req.gateway_id ?? "").trim();
+  const deviceId = (req.device_id ?? "").trim();
+  const platform = (req.platform ?? "").trim();
+  const name = (req.name ?? "").trim() || deviceId;
+  const hostname = (req.hostname ?? "").trim() || deviceId;
+  const wgPubKey = normalizeWireGuardPublicKey(req.wireguard_public_key ?? "");
+
+  if (
+    !userId ||
+    !networkId ||
+    networkId.length > 128 ||
+    !DEVICE_ID_RE.test(deviceId) ||
+    !ALLOWED_PLATFORMS.has(platform) ||
+    !wgPubKey ||
+    name.length > 255 ||
+    hostname.length > 255
+  ) {
+    throw ErrInvalidInput();
+  }
+
+  const nowISO = formatRFC3339Seconds(now);
+  const credRawID = randomHex(16);
+  const credentialID = `xdcid_${credRawID}`;
+  const credentialSecret = `xdc_${credRawID}.${newOpaqueToken("")}`;
+  const enrollmentSecret = newOpaqueToken("xenr_");
+  const credHash = await sha256Hex(credentialSecret);
+  const enrollHash = await sha256Hex(enrollmentSecret);
+  const credExpires = formatRFC3339Seconds(new Date(now.getTime() + opts.credentialTTLMs));
+  const enrollExpires = formatRFC3339Seconds(new Date(now.getTime() + opts.enrollmentTTLMs));
+
+  await client.query("BEGIN");
+  try {
+    const netRes = await client.query<NetworkRow>(
+      `SELECT * FROM overlay_networks WHERE id = $1 FOR UPDATE`,
+      [networkId],
+    );
+    const network = netRes.rows[0];
+    if (!network) {
+      throw ErrNotFound();
+    }
+
+    if ((network.owner_user_id ?? "").trim() !== userId) {
+      const memRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM overlay_network_members WHERE network_id = $1 AND user_id = $2`,
+        [network.id, userId],
+      );
+      if (Number.parseInt(memRes.rows[0]?.cnt ?? "0", 10) === 0) {
+        throw new OverlayError(403, "forbidden", "Forbidden");
+      }
+    }
+
+    if (gatewayId && gatewayId !== network.gateway_id) {
+      throw ErrInvalidInput();
+    }
+    if (deviceId === network.gateway_id || wgPubKey === network.gateway_wireguard_key) {
+      throw ErrDeviceConflict();
+    }
+
+    const existingRes = await client.query<DeviceRow>(
+      `SELECT * FROM overlay_devices WHERE id = $1 FOR UPDATE`,
+      [deviceId],
+    );
+    let device: DeviceRow;
+
+    if (existingRes.rows[0]) {
+      const existing = existingRes.rows[0];
+      const sameOwner =
+        existing.user_id === userId ||
+        (!(existing.user_id ?? "").trim() && (existing.user_uuid ?? "").trim() === userId) ||
+        (network.owner_user_id ?? "").trim() === userId;
+      if (existing.network_id !== network.id || existing.role !== ROLE_ONE || !sameOwner) {
+        throw ErrDeviceConflict();
+      }
+      const conflictRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM overlay_devices
+         WHERE network_id = $1 AND id <> $2 AND wireguard_public_key = $3`,
+        [network.id, existing.id, wgPubKey],
+      );
+      if (Number.parseInt(conflictRes.rows[0]?.cnt ?? "0", 10) > 0) {
+        throw ErrDeviceConflict();
+      }
+      const address = (existing.wireguard_address ?? "").trim() || (await allocateAddress(client, network));
+      await client.query(
+        `UPDATE overlay_device_credentials SET revoked_at = $1 WHERE device_id = $2 AND revoked_at IS NULL`,
+        [nowISO, existing.id],
+      );
+      const updRes = await client.query<DeviceRow>(
+        `UPDATE overlay_devices
+         SET name = $1, platform = $2, hostname = $3, wireguard_public_key = $4,
+             wireguard_address = $5, status = 'active', updated_at = $6
+         WHERE id = $7 AND network_id = $8
+         RETURNING *`,
+        [name, platform, hostname, wgPubKey, address, nowISO, existing.id, network.id],
+      );
+      device = updRes.rows[0];
+    } else {
+      const conflictRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM overlay_devices
+         WHERE network_id = $1 AND wireguard_public_key = $2`,
+        [network.id, wgPubKey],
+      );
+      if (Number.parseInt(conflictRes.rows[0]?.cnt ?? "0", 10) > 0) {
+        throw ErrDeviceConflict();
+      }
+      const address = await allocateAddress(client, network);
+      const insRes = await client.query<DeviceRow>(
+        `INSERT INTO overlay_devices
+         (id, user_uuid, user_id, network_id, role, name, platform, hostname,
+          wireguard_public_key, wireguard_address, status, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11, $11)
+         RETURNING *`,
+        [deviceId, userId, userId, network.id, ROLE_ONE, name, platform, hostname, wgPubKey, address, nowISO],
+      );
+      device = insRes.rows[0];
+    }
+
+    await advanceNetworkGenerationTx(client, network);
+    await client.query(
+      `INSERT INTO overlay_device_credentials
+       (id, device_id, credential_id, token_hash, issued_at, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $5)`,
+      [newId("cred"), device.id, credentialID, credHash, nowISO, credExpires],
+    );
+    await client.query(
+      `INSERT INTO overlay_enrollment_sessions
+       (id, device_id, token_hash, issued_at, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $4)`,
+      [newId("enr"), device.id, enrollHash, nowISO, enrollExpires],
+    );
+    await client.query("COMMIT");
+
+    return {
+      enrollment_token: enrollmentSecret,
+      token_type: "Bearer",
+      expires_at: enrollExpires,
+      scope: ["overlay:config:read", "overlay:config:ack", "overlay:device:revoke"],
+      device_credential: {
+        credential_id: credentialID,
+        credential: credentialSecret,
+        token_type: "Device",
+        issued_at: nowISO,
+        expires_at: credExpires,
+        scope: ["overlay:session:mint", "overlay:credential:rotate", "overlay:device:revoke"],
+      },
+      device: toDevice(device),
+      network: toNetwork(network),
+      signing_keys: buildSigningKeysList(signingCtx, now),
+    };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  }
 }

@@ -296,6 +296,16 @@ export interface UserGatewaySummary {
   last_seen_at?: string;
 }
 
+export interface UserEnrollRequest {
+  network_id: string;
+  gateway_id?: string;
+  device_id: string;
+  name?: string;
+  platform: string;
+  hostname?: string;
+  wireguard_public_key: string;
+}
+
 export interface AgentCredential {
   id: string;
   nodeId?: string;
