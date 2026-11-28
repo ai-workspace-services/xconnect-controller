@@ -178,14 +178,18 @@ export async function withPgClient<T>(
 ): Promise<T> {
   const conn = env.HYPERDRIVE?.connectionString;
   if (!conn) {
-    throw new Error("HYPERDRIVE binding is not configured");
+    throw new OverlayError(503, "database_unavailable", "Database unavailable");
   }
   const client = new Client({ connectionString: conn });
-  await client.connect();
+  try {
+    await client.connect();
+  } catch {
+    throw new OverlayError(503, "database_unavailable", "Database unavailable");
+  }
   try {
     return await fn(client);
   } finally {
-    await client.end();
+    await client.end().catch(() => {});
   }
 }
 
