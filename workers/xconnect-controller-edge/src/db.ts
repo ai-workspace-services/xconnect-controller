@@ -180,17 +180,22 @@ export async function withPgClient<T>(
   if (!conn) {
     throw new OverlayError(503, "database_unavailable", "Database unavailable");
   }
-  const client = new Client({ connectionString: conn });
-  try {
-    await client.connect();
-  } catch {
-    throw new OverlayError(503, "database_unavailable", "Database unavailable");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const client = new Client({ connectionString: conn });
+    try {
+      await client.connect();
+    } catch {
+      await client.end().catch(() => {});
+      if (attempt === 0) continue;
+      throw new OverlayError(503, "database_unavailable", "Database unavailable");
+    }
+    try {
+      return await fn(client);
+    } finally {
+      await client.end().catch(() => {});
+    }
   }
-  try {
-    return await fn(client);
-  } finally {
-    await client.end().catch(() => {});
-  }
+  throw new OverlayError(503, "database_unavailable", "Database unavailable");
 }
 
 function parseIPv4(ip: string): number {

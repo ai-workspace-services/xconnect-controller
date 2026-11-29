@@ -22,6 +22,7 @@ import (
 const (
 	// DefaultAgentUsersCacheTTL is the default TTL for GET /api/agent-server/v1/users.
 	DefaultAgentUsersCacheTTL = 15 * time.Second
+	defaultNodesStaleTTL      = 24 * time.Hour
 	defaultEventPollInterval  = 5 * time.Second
 	xconnectProxyIdentityDom  = "xconnect.proxy_identity_ref.v1"
 )
@@ -31,6 +32,7 @@ var errCustomEmailsRequired = errors.New("invalid custom emails")
 // ServiceConfig configures the agent-server and config-sync control plane.
 type ServiceConfig struct {
 	AgentUsersCacheTTL time.Duration
+	NodesCacheTTL      time.Duration
 	EventPollInterval  time.Duration
 	PublicURL          string
 	RoutingPolicy      RoutingPolicyConfig
@@ -58,6 +60,21 @@ func ResolveAgentUsersCacheTTL() time.Duration {
 	return DefaultAgentUsersCacheTTL
 }
 
+// ResolveNodesCacheTTL reads XCONNECT_NODES_CACHE_TTL (default 0s, "0" disables fresh cache while stale-while-error stays active).
+func ResolveNodesCacheTTL() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("XCONNECT_NODES_CACHE_TTL"))
+	if raw == "" || raw == "0" {
+		return 0
+	}
+	if parsed, err := time.ParseDuration(raw); err == nil && parsed >= 0 {
+		return parsed
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
 // ServiceConfigFromEnv constructs ServiceConfig from environment variables.
 func ServiceConfigFromEnv() ServiceConfig {
 	policy, err := LoadRoutingPolicyOrDefault("")
@@ -66,6 +83,7 @@ func ServiceConfigFromEnv() ServiceConfig {
 	}
 	return ServiceConfig{
 		AgentUsersCacheTTL: ResolveAgentUsersCacheTTL(),
+		NodesCacheTTL:      ResolveNodesCacheTTL(),
 		EventPollInterval:  defaultEventPollInterval,
 		PublicURL:          strings.TrimSpace(os.Getenv("PUBLIC_URL")),
 		RoutingPolicy:      policy,
@@ -80,12 +98,19 @@ type cachedAgentUsersEntry struct {
 	expiresAt time.Time
 }
 
+type cachedUserNodesEntry struct {
+	resolved   *userNodesContext
+	freshUntil time.Time
+	staleUntil time.Time
+}
+
 // Service implements Go Form A read-only agent-server, config sync, heartbeat, and identity endpoints.
 type Service struct {
 	store              Store
 	registry           *Registry
 	verifier           *auth.Verifier
 	agentUsersCacheTTL time.Duration
+	nodesCacheTTL      time.Duration
 	eventPollInterval  time.Duration
 	publicURL          string
 	routingPolicy      RoutingPolicyConfig
@@ -93,6 +118,9 @@ type Service struct {
 
 	cacheMu         sync.Mutex
 	agentUsersCache map[string]cachedAgentUsersEntry
+
+	nodesCacheMu sync.RWMutex
+	nodesCache   map[string]cachedUserNodesEntry
 }
 
 // NewService constructs a Service.
@@ -111,11 +139,13 @@ func NewService(st Store, registry *Registry, verifier *auth.Verifier, cfg Servi
 		registry:           registry,
 		verifier:           verifier,
 		agentUsersCacheTTL: cfg.AgentUsersCacheTTL,
+		nodesCacheTTL:      cfg.NodesCacheTTL,
 		eventPollInterval:  cfg.EventPollInterval,
 		publicURL:          strings.TrimSpace(cfg.PublicURL),
 		routingPolicy:      cfg.RoutingPolicy,
 		clock:              cfg.Clock,
 		agentUsersCache:    make(map[string]cachedAgentUsersEntry),
+		nodesCache:         make(map[string]cachedUserNodesEntry),
 	}
 }
 

@@ -1057,12 +1057,57 @@ func (s *Service) resolveAuthenticatedUser(c *gin.Context) (*User, bool) {
 }
 
 func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
-	user, ok := s.resolveAuthenticatedUser(c)
-	if !ok {
+	userID := strings.TrimSpace(auth.GetUserID(c))
+	if userID == "" || userID == "system" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "session_token_required", "message": "authentication is required"})
+		return nil, false
+	}
+	now := s.now()
+	if s.nodesCacheTTL > 0 && s.nodesCache != nil {
+		s.nodesCacheMu.RLock()
+		entry, ok := s.nodesCache[userID]
+		s.nodesCacheMu.RUnlock()
+		if ok && now.Before(entry.freshUntil) && entry.resolved != nil {
+			c.Header("X-Cache", "HIT")
+			return entry.resolved, true
+		}
+	}
+
+	staleFallback := func() (*userNodesContext, bool) {
+		if s.nodesCache == nil {
+			return nil, false
+		}
+		s.nodesCacheMu.RLock()
+		entry, ok := s.nodesCache[userID]
+		s.nodesCacheMu.RUnlock()
+		if ok && now.Before(entry.staleUntil) && entry.resolved != nil {
+			c.Header("X-Cache", "STALE")
+			return entry.resolved, true
+		}
+		return nil, false
+	}
+
+	if s.store == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "user_store_unavailable"})
+		return nil, false
+	}
+	user, err := s.store.GetUserByID(c.Request.Context(), userID)
+	if err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "user_not_found"})
+			return nil, false
+		}
+		if cached, ok := staleFallback(); ok {
+			return cached, true
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_to_fetch_user"})
 		return nil, false
 	}
 	ctx := c.Request.Context()
 	if blocked, err := s.proxyAccountBlocked(ctx, user); err != nil {
+		if cached, ok := staleFallback(); ok {
+			return cached, true
+		}
 		respondError(c, http.StatusServiceUnavailable, "network_access_unavailable", "network access is unavailable")
 		return nil, false
 	} else if blocked {
@@ -1072,6 +1117,9 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 
 	quotaStatus, err := s.evaluateDualBucketQuotaForUser(ctx, user)
 	if err != nil {
+		if cached, ok := staleFallback(); ok {
+			return cached, true
+		}
 		respondError(c, http.StatusServiceUnavailable, "quota_unavailable", "failed to evaluate quota")
 		return nil, false
 	}
@@ -1091,7 +1139,6 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 		return nil, false
 	}
 
-	now := s.now()
 	if user.ProxyUUIDExpiresAt != nil && now.After(*user.ProxyUUIDExpiresAt) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "proxy_uuid_expired", "message": "proxy access has expired, please renew"})
 		return nil, false
@@ -1099,6 +1146,9 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 
 	access, err := s.networkAccessForUser(ctx, user)
 	if err != nil {
+		if cached, ok := staleFallback(); ok {
+			return cached, true
+		}
 		respondError(c, http.StatusServiceUnavailable, "network_access_unavailable", "network access is unavailable")
 		return nil, false
 	}
@@ -1109,6 +1159,9 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 
 	packageName, err := s.billingPackageName(ctx, user)
 	if err != nil {
+		if cached, ok := staleFallback(); ok {
+			return cached, true
+		}
 		respondError(c, http.StatusServiceUnavailable, "billing_profile_unavailable", "failed to evaluate subscription resource class")
 		return nil, false
 	}
@@ -1219,7 +1272,7 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 		return nil, false
 	}
 
-	return &userNodesContext{
+	resolved := &userNodesContext{
 		user:                    user,
 		access:                  access,
 		packageName:             packageName,
@@ -1227,7 +1280,17 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 		highSpeedQuotaExhausted: quotaStatus.gateEnabled && quotaStatus.highSpeedExhausted,
 		nodes:                   nodes,
 		subNodes:                subNodes,
-	}, true
+	}
+	if s.nodesCache != nil && (len(nodes) > 0 || access.Mode != "dedicated") {
+		s.nodesCacheMu.Lock()
+		s.nodesCache[userID] = cachedUserNodesEntry{
+			resolved:   resolved,
+			freshUntil: now.Add(s.nodesCacheTTL),
+			staleUntil: now.Add(defaultNodesStaleTTL),
+		}
+		s.nodesCacheMu.Unlock()
+	}
+	return resolved, true
 }
 
 func (s *Service) resolveScopedAgent(c *gin.Context, credential Identity, requested string, readOnly bool) (Identity, *TeamAgentEnrollment, bool) {

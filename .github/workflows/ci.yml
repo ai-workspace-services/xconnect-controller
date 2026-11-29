@@ -97,6 +97,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ env.CLOUDFLARE_API_TOKEN }}
           CONFIGURED_HYPERDRIVE_ID: ${{ vars.CLOUDFLARE_HYPERDRIVE_ID }}
+          CONFIGURED_CACHE_KV_ID: ${{ vars.CLOUDFLARE_CACHE_KV_ID }}
         run: |
           set -euo pipefail
           HD_ID="${CONFIGURED_HYPERDRIVE_ID}"
@@ -111,7 +112,22 @@ jobs:
               process.stdout.write((preferred && preferred.id) || "");
             ' "${HD_JSON}")
           fi
-          CLOUDFLARE_HYPERDRIVE_ID="${HD_ID}" node scripts/render-wrangler-config.mjs
+          KV_ID="${CONFIGURED_CACHE_KV_ID}"
+          if [ -z "${KV_ID}" ]; then
+            KV_JSON=$(curl -sS --max-time 15 \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces?per_page=100" || echo '{}')
+            KV_ID=$(node -e '
+              const data = JSON.parse(process.argv[1] || "{}");
+              const items = Array.isArray(data.result) ? data.result : [];
+              const preferred =
+                items.find((item) => item && /^xconnect/i.test(item.title || "")) ||
+                items.find((item) => item && /cache/i.test(item.title || "")) ||
+                items[0];
+              process.stdout.write((preferred && preferred.id) || "");
+            ' "${KV_JSON}")
+          fi
+          CLOUDFLARE_HYPERDRIVE_ID="${HD_ID}" CLOUDFLARE_CACHE_KV_ID="${KV_ID}" node scripts/render-wrangler-config.mjs
       - name: Deploy xconnect-controller-edge to Cloudflare Workers
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ env.CLOUDFLARE_ACCOUNT_ID }}

@@ -11,6 +11,10 @@ id = "REPLACE_WITH_HYPERDRIVE_ID"
 # or uncomment localConnectionString below during local testing only.
 # localConnectionString = "postgres://postgres:postgres@127.0.0.1:5432/account"
 
+[[kv_namespaces]]
+binding = "XCONNECT_CACHE_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
 [vars]
 ACCOUNTS_JWKS_URL = "https://accounts.svc.plus/.well-known/jwks.json"
 XCONNECT_OVERLAY_REQUIRE_SIGNING_KEY = "true"

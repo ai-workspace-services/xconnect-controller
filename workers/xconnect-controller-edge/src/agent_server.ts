@@ -36,7 +36,9 @@ export interface AgentServerDeps {
 
 const DEFAULT_AGENT_USERS_TTL_SEC = 15;
 const DEFAULT_STATUS_TTL_SEC = 5;
-const DEFAULT_NODES_TTL_SEC = 5;
+const DEFAULT_NODES_TTL_SEC = 3600;
+const DEFAULT_STALE_NODES_TTL_SEC = 86400;
+const DEFAULT_SESSION_AUTH_CACHE_TTL_SEC = 300;
 const REGIONAL_HEARTBEAT_TTL_MS = 5 * 60_000;
 
 const ROUTING_POOL_MEDIA = "Media-Pool";
@@ -317,18 +319,47 @@ function resolveCacheStore(deps: AgentServerDeps): EdgeCacheStore | undefined {
   return g.caches?.default;
 }
 
+interface KvCachedEntry {
+  body: string;
+  etag: string;
+  freshUntil: number;
+  staleUntil: number;
+}
+
+function scheduleBackground(c: Context<{ Bindings: WorkerEnv }>, promise: Promise<unknown>): Promise<void> {
+  let waitUntil: ((p: Promise<unknown>) => void) | undefined;
+  try {
+    const execCtx = (c as unknown as { executionCtx?: { waitUntil?: (p: Promise<unknown>) => void } })
+      .executionCtx;
+    waitUntil = execCtx?.waitUntil?.bind(execCtx);
+  } catch {
+    waitUntil = undefined;
+  }
+  if (waitUntil) {
+    waitUntil(promise.catch(() => {}));
+    return Promise.resolve();
+  }
+  return promise.then(() => {}).catch(() => {});
+}
+
 async function respondWithEdgeCache(
   c: Context<{ Bindings: WorkerEnv }>,
   opts: {
     cacheStore?: EdgeCacheStore;
+    kv?: KVNamespace;
     cacheKeyUrl: string;
     ttlSeconds: number;
+    staleSeconds?: number;
+    now?: () => Date;
     contentType: string;
     responseCacheControl: string;
     compute: () => Promise<{ body: string; etag?: string }>;
   },
 ): Promise<Response> {
   const cacheReq = new Request(opts.cacheKeyUrl, { method: "GET" });
+  const nowMs = (opts.now ? opts.now() : new Date()).getTime();
+  const staleSec = opts.staleSeconds ?? 0;
+
   if (opts.cacheStore && opts.ttlSeconds > 0) {
     const hit = await opts.cacheStore.match(cacheReq);
     if (hit) {
@@ -344,7 +375,60 @@ async function respondWithEdgeCache(
     }
   }
 
-  const computed = await opts.compute();
+  let kvEntry: KvCachedEntry | null = null;
+  if (opts.kv && (opts.ttlSeconds > 0 || staleSec > 0)) {
+    try {
+      const raw = await opts.kv.get<KvCachedEntry>(opts.cacheKeyUrl, "json");
+      if (raw && typeof raw.body === "string" && typeof raw.etag === "string") {
+        kvEntry = raw;
+        if (opts.ttlSeconds > 0 && nowMs < raw.freshUntil) {
+          if (opts.cacheStore) {
+            const remainingSec = Math.max(1, Math.floor((raw.freshUntil - nowMs) / 1000));
+            await scheduleBackground(
+              c,
+              opts.cacheStore.put(
+                cacheReq,
+                new Response(raw.body, {
+                  status: 200,
+                  headers: {
+                    "Content-Type": opts.contentType,
+                    "Cache-Control": `public, max-age=${remainingSec}`,
+                    ETag: raw.etag,
+                  },
+                }),
+              ),
+            );
+          }
+          c.header("ETag", raw.etag);
+          c.header("Cache-Control", opts.responseCacheControl);
+          c.header("X-Cache", "HIT");
+          if (etagMatches(c.req.header("If-None-Match"), raw.etag)) {
+            return c.body(null, 304);
+          }
+          return c.body(raw.body, 200, { "Content-Type": opts.contentType });
+        }
+      }
+    } catch {
+      kvEntry = null;
+    }
+  }
+
+  let computed: { body: string; etag?: string };
+  try {
+    computed = await opts.compute();
+  } catch (err) {
+    const isClientAuthOrNotFound = err instanceof OverlayError && err.status < 500;
+    if (!isClientAuthOrNotFound && kvEntry && nowMs < kvEntry.staleUntil) {
+      c.header("ETag", kvEntry.etag);
+      c.header("Cache-Control", opts.responseCacheControl);
+      c.header("X-Cache", "STALE");
+      if (etagMatches(c.req.header("If-None-Match"), kvEntry.etag)) {
+        return c.body(null, 304);
+      }
+      return c.body(kvEntry.body, 200, { "Content-Type": opts.contentType });
+    }
+    throw err;
+  }
   const etag = computed.etag || (await computeETag(computed.body));
 
   if (opts.cacheStore && opts.ttlSeconds > 0) {
@@ -356,20 +440,21 @@ async function respondWithEdgeCache(
         ETag: etag,
       },
     });
-    const putPromise = opts.cacheStore.put(cacheReq, toStore);
-    let waitUntil: ((p: Promise<unknown>) => void) | undefined;
-    try {
-      const execCtx = (c as unknown as { executionCtx?: { waitUntil?: (p: Promise<unknown>) => void } })
-        .executionCtx;
-      waitUntil = execCtx?.waitUntil?.bind(execCtx);
-    } catch {
-      waitUntil = undefined;
-    }
-    if (waitUntil) {
-      waitUntil(putPromise);
-    } else {
-      await putPromise;
-    }
+    await scheduleBackground(c, opts.cacheStore.put(cacheReq, toStore));
+  }
+
+  if (opts.kv && (opts.ttlSeconds > 0 || staleSec > 0)) {
+    const kvTtl = Math.max(60, opts.ttlSeconds, staleSec);
+    const payload: KvCachedEntry = {
+      body: computed.body,
+      etag,
+      freshUntil: nowMs + opts.ttlSeconds * 1000,
+      staleUntil: nowMs + Math.max(opts.ttlSeconds, staleSec) * 1000,
+    };
+    await scheduleBackground(
+      c,
+      opts.kv.put(opts.cacheKeyUrl, JSON.stringify(payload), { expirationTtl: kvTtl }),
+    );
   }
 
   c.header("ETag", etag);
@@ -2014,10 +2099,50 @@ async function authenticateJWTAllowQuery(
   } catch (err) {
     if (deps.withClient) {
       const now = deps.now ? deps.now() : new Date();
+      const cacheStore = resolveCacheStore(deps);
+      const tokenHash = await sha256Hex(token);
+      const authCacheKey = `https://cache.xconnect.internal/auth/session?hash=${tokenHash}`;
+      if (cacheStore) {
+        const hit = await cacheStore.match(authCacheKey);
+        if (hit) {
+          const cachedUserId = (await hit.text()).trim();
+          if (cachedUserId) return cachedUserId;
+        }
+      }
+      if (c.env.XCONNECT_CACHE_KV) {
+        try {
+          const kvHit = await c.env.XCONNECT_CACHE_KV.get(authCacheKey, "text");
+          if (kvHit && kvHit.trim()) {
+            return kvHit.trim();
+          }
+        } catch {
+          // ignore KV read failure during auth fallback
+        }
+      }
       const sessionUserId = await deps.withClient(c.env, (client) =>
         lookupSessionUserId(client, token, now),
       );
       if (sessionUserId) {
+        if (cacheStore) {
+          await scheduleBackground(
+            c,
+            cacheStore.put(
+              authCacheKey,
+              new Response(sessionUserId, {
+                status: 200,
+                headers: { "Cache-Control": `public, max-age=${DEFAULT_SESSION_AUTH_CACHE_TTL_SEC}` },
+              }),
+            ),
+          );
+        }
+        if (c.env.XCONNECT_CACHE_KV) {
+          await scheduleBackground(
+            c,
+            c.env.XCONNECT_CACHE_KV.put(authCacheKey, sessionUserId, {
+              expirationTtl: DEFAULT_SESSION_AUTH_CACHE_TTL_SEC,
+            }),
+          );
+        }
         return sessionUserId;
       }
     }
@@ -2451,8 +2576,11 @@ export async function handleListAgentNodes(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    kv: c.env.XCONNECT_CACHE_KV,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
+    staleSeconds: DEFAULT_STALE_NODES_TTL_SEC,
+    now: () => (deps.now ? deps.now() : new Date()),
     contentType: "application/json; charset=utf-8",
     responseCacheControl: "private, no-store",
     compute: async () => {
@@ -2498,8 +2626,11 @@ export async function handleGetSubscription(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    kv: c.env.XCONNECT_CACHE_KV,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
+    staleSeconds: DEFAULT_STALE_NODES_TTL_SEC,
+    now: () => (deps.now ? deps.now() : new Date()),
     contentType,
     responseCacheControl: "private, no-store",
     compute: async () => {
@@ -2552,8 +2683,11 @@ export async function handleSyncConfig(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    kv: c.env.XCONNECT_CACHE_KV,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
+    staleSeconds: DEFAULT_STALE_NODES_TTL_SEC,
+    now: () => (deps.now ? deps.now() : new Date()),
     contentType: "application/json; charset=utf-8",
     responseCacheControl: "private, no-store",
     compute: async () => {
