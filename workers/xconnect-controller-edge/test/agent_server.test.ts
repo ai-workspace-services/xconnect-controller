@@ -649,3 +649,101 @@ test("Worker Form B: authenticates opaque public.sessions tokens via Bearer and 
   );
   assert.equal(suspendedResp.status, 403);
 });
+
+test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outage", async () => {
+  let now = new Date("2026-11-29T00:00:00Z");
+  let dbDown = false;
+  const userId = "c77c9f3a-5d63-4b99-9c3a-9dfeb6d57da4";
+  const kvMap = new Map<string, string>();
+  const mockKv = {
+    get: async (key: string, type?: string) => {
+      const val = kvMap.get(key) ?? null;
+      if (val === null) return null;
+      return type === "json" ? JSON.parse(val) : val;
+    },
+    put: async (key: string, value: string) => {
+      kvMap.set(key, value);
+    },
+  };
+  const state: MockDBState = {
+    users: [
+      {
+        id: userId,
+        name: "kv-user",
+        email: "kv@example.test",
+        role: "user",
+        groups: ["segment:whitelist:free", "User"],
+        email_verified: true,
+        active: true,
+        proxy_uuid: userId,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-11-29T00:00:00Z",
+      },
+    ],
+    agents: [
+      {
+        id: "jp-xconnect-01.svc.plus",
+        name: "jp-xconnect-01.svc.plus",
+        groups: ["internal", "resource:plus"],
+        healthy: true,
+        last_heartbeat: "2026-11-29T00:00:00Z",
+        clients_count: 1,
+        sync_revision: "rev-kv",
+        updated_at: "2026-11-29T00:00:00Z",
+      },
+    ],
+    healthSnapshots: [
+      { node_id: "jp-xconnect-01.svc.plus", region: "jp", pricing_group: "plus", healthy: true, sampled_at: "2026-11-29T00:00:00Z" },
+    ],
+    billingProfiles: [{ account_uuid: userId, package_name: "whitelist", included_quota_bytes: 30 * 1024 ** 3 }],
+    quotaStates: [
+      {
+        account_uuid: userId,
+        remaining_included_quota: 30 * 1024 ** 3,
+        remaining_high_speed_quota: 0,
+        arrears: false,
+        throttle_state: "normal",
+        suspend_state: "active",
+        proxy_access_state: "active",
+      },
+    ],
+    blacklist: [],
+    teams: [],
+    memberships: [],
+    enrollments: [],
+    sessions: [{ token: "kv-opaque-session", user_uuid: userId, expires_at: "2026-12-01T00:00:00Z" }],
+    queries: [],
+  };
+  const mockPg = createMockPg(state);
+  const app = createApp({
+    withClient: async (_env, fn) => {
+      if (dbDown) throw new Error("Simulated Hyperdrive outage");
+      return fn(mockPg as never);
+    },
+    now: () => now,
+  });
+  const env = {
+    HYPERDRIVE: { connectionString: "postgres://mock" },
+    XCONNECT_CACHE_KV: mockKv,
+    XCONNECT_AGENT_NODES_CACHE_TTL: "3600",
+  } as unknown as WorkerEnv;
+
+  // 1. Initial MISS populates KV
+  const r1 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("X-Cache"), "MISS");
+  assert.equal(((await r1.json()) as unknown[]).length, 1);
+
+  // 2. Subsequent request within 1h hits KV even with DB down (auth cached + nodes cached)
+  dbDown = true;
+  const r2 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("X-Cache"), "HIT");
+
+  // 3. After 1h fresh TTL expires (within 24h stale window), DB outage serves X-Cache: STALE
+  now = new Date("2026-11-29T02:00:00Z");
+  const r3 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("X-Cache"), "STALE");
+  assert.equal(((await r3.json()) as unknown[]).length, 1);
+});

@@ -421,6 +421,7 @@ export interface RouteRule {
 
 export interface WorkerEnv {
   HYPERDRIVE: Hyperdrive;
+  XCONNECT_CACHE_KV?: KVNamespace;
   ACCOUNTS_JWKS_URL?: string;
   JWT_ACCESS_SECRET?: string;
   INTERNAL_SERVICE_TOKEN?: string;
