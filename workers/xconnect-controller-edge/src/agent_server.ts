@@ -36,7 +36,7 @@ export interface AgentServerDeps {
 
 const DEFAULT_AGENT_USERS_TTL_SEC = 15;
 const DEFAULT_STATUS_TTL_SEC = 5;
-const DEFAULT_NODES_TTL_SEC = 3600;
+const DEFAULT_NODES_TTL_SEC = 15;
 const DEFAULT_STALE_NODES_TTL_SEC = 86400;
 const DEFAULT_SESSION_AUTH_CACHE_TTL_SEC = 300;
 const REGIONAL_HEARTBEAT_TTL_MS = 5 * 60_000;
@@ -829,6 +829,9 @@ async function loadNodeSnapshotsFromDB(
         entryPoint: regionalEntryHost(nodeId),
       });
     } else {
+      if (existing.groups.length === 0 && defaultGroups.length > 0) {
+        existing.groups = defaultGroups;
+      }
       if (!existing.region && n.region) {
         existing.region = String(n.region).trim().toLowerCase();
       }
