@@ -14,6 +14,7 @@ import {
   computeETag,
   etagMatches,
   loadSigningContext,
+  sha256Hex,
   type SigningContext,
 } from "./crypto.ts";
 import {
@@ -36,6 +37,7 @@ import {
   SIGNED_CONFIG_V2_MEDIA_TYPE,
   type DeviceSessionRequest,
   type ExchangeRequest,
+  type GatewaySignedConfig,
   type SignedConfigAckRequest,
   type UserEnrollRequest,
   type WorkerEnv,
@@ -53,14 +55,22 @@ async function requireSigningContext(env: WorkerEnv): Promise<SigningContext> {
   return loadSigningContext(env);
 }
 
+const GATEWAY_SIGNED_CONFIG_ISOLATE_TTL_MS = 30_000;
+const MAX_GATEWAY_CONFIG_CACHE_ENTRIES = 256;
+
 export function createApp(deps: AgentServerDeps = {}) {
   const app = new Hono<{ Bindings: WorkerEnv }>();
   const agentDeps: AgentServerDeps = {
     withClient: deps.withClient ?? withPgClient,
     cacheStore: deps.cacheStore,
+    isolateCache: deps.isolateCache ?? new Map(),
     staticEd25519Keys: deps.staticEd25519Keys,
     now: deps.now,
   };
+  const gatewayConfigCache = new Map<
+    string,
+    { config: GatewaySignedConfig; etag: string; freshUntil: number }
+  >();
 
   app.onError((err, c) => {
     if (err instanceof OverlayError) {
@@ -138,10 +148,41 @@ export function createApp(deps: AgentServerDeps = {}) {
     const v2 = (c.req.header("Accept") ?? "").includes(GATEWAY_SIGNED_CONFIG_V2_MEDIA_TYPE);
     const signingCtx = await requireSigningContext(c.env);
     const opts = serviceOptionsFromEnv(c.env);
-    const { config, etag } = await withPgClient(c.env, (client) =>
-      getGatewaySignedConfig(client, signingCtx, opts, token, v2),
-    );
+    const now = agentDeps.now ? agentDeps.now() : new Date();
+    const nowMs = now.getTime();
+    const tokenHash = await sha256Hex(token);
+    const cacheKey = `${tokenHash}:${v2 ? "v2" : "v1"}:${signingCtx.keyId}:${opts.localProxyPort}:${opts.defaultGatewayFrontend}:${opts.defaultGatewayListenSocket}`;
 
+    let result: { config: GatewaySignedConfig; etag: string } | undefined;
+    const cached = gatewayConfigCache.get(cacheKey);
+    if (cached && nowMs < cached.freshUntil) {
+      gatewayConfigCache.delete(cacheKey);
+      gatewayConfigCache.set(cacheKey, cached);
+      result = { config: cached.config, etag: cached.etag };
+    } else {
+      if (cached) {
+        gatewayConfigCache.delete(cacheKey);
+      }
+      result = await agentDeps.withClient!(c.env, (client) =>
+        getGatewaySignedConfig(client as never, signingCtx, opts, token, v2, now),
+      );
+      const configExpiryMs = new Date(result.config.expires_at).getTime();
+      const freshUntil = Math.min(nowMs + GATEWAY_SIGNED_CONFIG_ISOLATE_TTL_MS, configExpiryMs);
+      if (freshUntil > nowMs) {
+        while (gatewayConfigCache.size >= MAX_GATEWAY_CONFIG_CACHE_ENTRIES) {
+          const oldestKey = gatewayConfigCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          gatewayConfigCache.delete(oldestKey);
+        }
+        gatewayConfigCache.set(cacheKey, {
+          config: result.config,
+          etag: result.etag,
+          freshUntil,
+        });
+      }
+    }
+
+    const { config, etag } = result;
     c.header("Cache-Control", "private, no-store");
     c.header("Vary", "Accept");
     c.header("ETag", etag);

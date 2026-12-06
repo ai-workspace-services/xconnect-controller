@@ -747,3 +747,379 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
   assert.equal(r3.headers.get("X-Cache"), "STALE");
   assert.equal(((await r3.json()) as unknown[]).length, 1);
 });
+
+test("Worker P0/P1: /api/agent-server/v1/users consolidates 7 queries into 1 CTE, uses 60s default TTL, isolate cache, and KV", async () => {
+  let now = new Date("2026-12-01T00:00:00Z");
+  const queries: string[] = [];
+  const kvMap = new Map<string, string>();
+  const mockKv = {
+    get: async (key: string, type?: string) => {
+      const val = kvMap.get(key) ?? null;
+      if (val === null) return null;
+      return type === "json" ? JSON.parse(val) : val;
+    },
+    put: async (key: string, value: string) => {
+      kvMap.set(key, value);
+    },
+  };
+
+  const cteClient: PgQueryExecutor = {
+    async query<T = Record<string, unknown>>(sql: string): Promise<{ rows: T[] }> {
+      queries.push(sql);
+      if (sql.includes("json_build_object") && sql.includes("users_cte")) {
+        return {
+          rows: [
+            {
+              payload: {
+                users: [
+                  {
+                    id: "u-valid",
+                    name: "valid",
+                    email: "valid@example.test",
+                    role: "user",
+                    groups: ["segment:whitelist:free"],
+                    email_verified: true,
+                    active: true,
+                    proxy_uuid: "11111111-1111-4111-8111-111111111111",
+                    created_at: now.toISOString(),
+                    updated_at: now.toISOString(),
+                  },
+                  {
+                    id: "u-blocked",
+                    name: "blocked",
+                    email: "blocked@example.test",
+                    role: "user",
+                    groups: ["segment:whitelist:free"],
+                    email_verified: true,
+                    active: true,
+                    proxy_uuid: "22222222-2222-4222-8222-222222222222",
+                    created_at: now.toISOString(),
+                    updated_at: now.toISOString(),
+                  },
+                  {
+                    id: "u-blacklisted",
+                    name: "blacklisted",
+                    email: "spam@example.test",
+                    role: "user",
+                    groups: ["segment:whitelist:free"],
+                    email_verified: true,
+                    active: true,
+                    proxy_uuid: "33333333-3333-4333-8333-333333333333",
+                    created_at: now.toISOString(),
+                    updated_at: now.toISOString(),
+                  },
+                ],
+                blocked_user_ids: ["u-blocked"],
+                blacklisted_emails: ["spam@example.test"],
+                teams: [],
+                memberships: [],
+                billing_profiles: [
+                  {
+                    account_uuid: "u-valid",
+                    package_name: "whitelist",
+                    included_quota_bytes: 10 * 1024 ** 3,
+                    high_speed_quota_bytes: 0,
+                  },
+                ],
+                quota_states: [
+                  {
+                    account_uuid: "u-valid",
+                    remaining_included_quota: 5 * 1024 ** 3,
+                    remaining_high_speed_quota: 0,
+                    suspend_state: "active",
+                    proxy_access_state: "active",
+                  },
+                  {
+                    account_uuid: "u-blocked",
+                    remaining_included_quota: 5 * 1024 ** 3,
+                    remaining_high_speed_quota: 0,
+                    suspend_state: "suspended",
+                    proxy_access_state: "active",
+                  },
+                ],
+              },
+            } as unknown as T,
+          ],
+        };
+      }
+      throw new Error(`Unexpected fallback query when CTE payload succeeded: ${sql}`);
+    },
+  };
+
+  // No cacheStore passed (simulates *.workers.dev where caches.default is a no-op)
+  const app = createApp({
+    withClient: async (_env, fn) => fn(cteClient),
+    now: () => now,
+  });
+
+  const env = {
+    HYPERDRIVE: { connectionString: "postgres://mock" },
+    XCONNECT_CACHE_KV: mockKv,
+    XCONNECT_AGENT_CREDENTIALS_JSON: JSON.stringify([
+      { id: "jp-xconnect-01.svc.plus", name: "JP Plus", token: "agent-cte-tok", groups: ["resource:plus"] },
+    ]),
+  } as unknown as WorkerEnv;
+
+  // 1. Cache MISS executes exactly 1 SQL CTE query and populates KV + isolate cache
+  const r1 = await app.request(
+    "/api/agent-server/v1/users",
+    { headers: { Authorization: "Bearer agent-cte-tok" } },
+    env,
+  );
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("X-Cache"), "MISS");
+  assert.equal(r1.headers.get("X-Edge-Cache"), "MISS");
+  assert.equal(queries.length, 1, "CTE consolidation must issue exactly 1 SQL query on cache miss");
+  assert.equal(kvMap.size, 1, "handleListAgentUsers must populate XCONNECT_CACHE_KV");
+  const body1 = (await r1.json()) as { clients: { Email: string }[]; total: number };
+  assert.equal(body1.total, 1);
+  assert.deepEqual(
+    body1.clients.map((c) => c.Email),
+    ["valid@example.test"],
+  );
+  const etag1 = r1.headers.get("ETag");
+  assert.ok(etag1);
+
+  // 2. Within default 60s TTL (at +59s), isolate cache serves HIT with 0 SQL queries
+  now = new Date("2026-12-01T00:00:59Z");
+  const r2 = await app.request(
+    "/api/agent-server/v1/users",
+    { headers: { Authorization: "Bearer agent-cte-tok" } },
+    env,
+  );
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("X-Cache"), "HIT");
+  assert.equal(r2.headers.get("X-Edge-Cache"), "ISOLATE-HIT");
+  assert.equal(queries.length, 1, "Isolate cache HIT must issue 0 SQL queries");
+
+  // 3. ETag 304 from isolate cache
+  const r3 = await app.request(
+    "/api/agent-server/v1/users",
+    { headers: { Authorization: "Bearer agent-cte-tok", "If-None-Match": etag1! } },
+    env,
+  );
+  assert.equal(r3.status, 304);
+  assert.equal(r3.headers.get("X-Edge-Cache"), "ISOLATE-HIT");
+  assert.equal(queries.length, 1);
+
+  // 4. Past default 60s TTL (at +61s), cache expires and re-runs the single CTE query
+  now = new Date("2026-12-01T00:01:01Z");
+  const r4 = await app.request(
+    "/api/agent-server/v1/users",
+    { headers: { Authorization: "Bearer agent-cte-tok" } },
+    env,
+  );
+  assert.equal(r4.status, 200);
+  assert.equal(r4.headers.get("X-Cache"), "MISS");
+  assert.equal(queries.length, 2);
+});
+
+test("Worker P0: /api/overlay/v1/gateway/signed-config consolidates 4 SELECTs into 1 CTE and caches 30s in isolate", async () => {
+  let now = new Date("2026-12-01T01:00:00Z");
+  const queries: string[] = [];
+
+  const mockGatewayClient: PgQueryExecutor = {
+    async query<T = Record<string, unknown>>(sql: string): Promise<{ rows: T[] }> {
+      queries.push(sql);
+      if (sql.includes("json_build_object") && sql.includes("overlay_enrollment_sessions")) {
+        return {
+          rows: [
+            {
+              payload: {
+                enrollment: {
+                  id: "enr-1",
+                  device_id: "jp-gw-01",
+                  token_hash: "ignored",
+                  issued_at: "2026-12-01T00:55:00Z",
+                  expires_at: "2026-12-01T01:15:00Z",
+                  consumed_at: null,
+                },
+                device: {
+                  id: "jp-gw-01",
+                  user_uuid: "owner-1",
+                  user_id: "owner-1",
+                  network_id: "net-jp-01",
+                  role: "gateway",
+                  name: "jp-gw-01",
+                  platform: "linux",
+                  hostname: "jp-gw-01",
+                  wireguard_public_key: golden.public_key_base64,
+                  wireguard_address: "10.67.0.1/32",
+                  status: "active",
+                  last_seen_at: null,
+                  created_at: "2026-12-01T00:00:00Z",
+                  updated_at: "2026-12-01T00:00:00Z",
+                },
+                network: {
+                  id: "net-jp-01",
+                  display_name: "JP Net",
+                  cidr: "10.67.0.0/16",
+                  gateway_id: "jp-gw-01",
+                  gateway_wireguard_key: golden.public_key_base64,
+                  gateway_wireguard_address: "10.67.0.1/32",
+                  gateway_endpoint_host: "jp-gw-01.svc.plus",
+                  gateway_endpoint_port: 443,
+                  transport_server_name: "jp-gw-01.svc.plus",
+                  transport_port: 443,
+                  transport_auth_id: "11111111-1111-1111-1111-111111111111",
+                  transport_kind: "vless-xhttp",
+                  transport_path: "/xconnect",
+                  transport_mode: "auto",
+                  transport_host: "",
+                  gateway_frontend: "caddy-unix-h2c",
+                  gateway_listen_socket: "/run/xconnect-gateway/xray.sock",
+                  connection_mode: "wg_vless_l3",
+                  owner_user_id: "owner-1",
+                  config_generation: 3,
+                  created_at: "2026-12-01T00:00:00Z",
+                  updated_at: "2026-12-01T00:00:00Z",
+                },
+                peers: [
+                  {
+                    id: "one-peer-1",
+                    role: "one",
+                    wireguard_public_key: golden.public_key_base64,
+                    wireguard_address: "10.67.0.2/32",
+                  },
+                ],
+              },
+            } as unknown as T,
+          ],
+        };
+      }
+      throw new Error(`Unexpected query: ${sql}`);
+    },
+  };
+
+  const app = createApp({
+    withClient: async (_env, fn) => fn(mockGatewayClient),
+    now: () => now,
+  });
+
+  const env = {
+    HYPERDRIVE: { connectionString: "postgres://mock" },
+    XCONNECT_OVERLAY_SIGNING_KEY_ID: golden.key_id,
+    XCONNECT_OVERLAY_SIGNING_PRIVATE_KEY: golden.seed_base64,
+  } as unknown as WorkerEnv;
+
+  // 1. Initial call uses 1 CTE query
+  const r1 = await app.request(
+    "/api/overlay/v1/gateway/signed-config",
+    {
+      headers: {
+        Authorization: "Bearer xenr_test_gateway_token",
+        Accept: "application/vnd.xconnect.gateway-config.v2+json",
+      },
+    },
+    env,
+  );
+  assert.equal(r1.status, 200);
+  assert.equal(queries.length, 1);
+  const cfg = (await r1.json()) as { gateway_id: string; peers: unknown[]; generation: number };
+  assert.equal(cfg.gateway_id, "jp-gw-01");
+  assert.equal(cfg.generation, 3);
+  assert.equal(cfg.peers.length, 1);
+  const etag = r1.headers.get("ETag");
+  assert.ok(etag);
+
+  // 2. Within 30s isolate TTL, hits isolate cache with 0 SQL queries
+  now = new Date("2026-12-01T01:00:25Z");
+  const r2 = await app.request(
+    "/api/overlay/v1/gateway/signed-config",
+    {
+      headers: {
+        Authorization: "Bearer xenr_test_gateway_token",
+        Accept: "application/vnd.xconnect.gateway-config.v2+json",
+        "If-None-Match": etag!,
+      },
+    },
+    env,
+  );
+  assert.equal(r2.status, 304);
+  assert.equal(queries.length, 1);
+
+  // 3. Past 30s isolate TTL, re-queries CTE once
+  now = new Date("2026-12-01T01:00:31Z");
+  const r3 = await app.request(
+    "/api/overlay/v1/gateway/signed-config",
+    {
+      headers: {
+        Authorization: "Bearer xenr_test_gateway_token",
+        Accept: "application/vnd.xconnect.gateway-config.v2+json",
+      },
+    },
+    env,
+  );
+  assert.equal(r3.status, 200);
+  assert.equal(queries.length, 2);
+});
+
+test("Worker P1: isolate cache bounds size to 256 entries via LRU eviction", async () => {
+  const now = new Date("2026-12-01T02:00:00Z");
+  let queryCount = 0;
+  const isolateCache = new Map();
+
+  const cteClient: PgQueryExecutor = {
+    async query<T = Record<string, unknown>>(): Promise<{ rows: T[] }> {
+      queryCount++;
+      return {
+        rows: [
+          {
+            payload: {
+              users: [],
+              blocked_user_ids: [],
+              blacklisted_emails: [],
+              teams: [],
+              memberships: [],
+              billing_profiles: [],
+              quota_states: [],
+            },
+          } as unknown as T,
+        ],
+      };
+    },
+  };
+
+  const app = createApp({
+    withClient: async (_env, fn) => fn(cteClient),
+    isolateCache,
+    now: () => now,
+  });
+
+  const env = {
+    HYPERDRIVE: { connectionString: "postgres://mock" },
+    INTERNAL_SERVICE_TOKEN: "shared-internal-tok",
+  } as unknown as WorkerEnv;
+
+  for (let i = 0; i < 260; i++) {
+    const resp = await app.request(
+      "/api/agent-server/v1/users",
+      {
+        headers: {
+          Authorization: "Bearer shared-internal-tok",
+          "X-Agent-ID": `agent-${i}`,
+        },
+      },
+      env,
+    );
+    assert.equal(resp.status, 200);
+  }
+
+  assert.equal(queryCount, 260);
+  assert.equal(isolateCache.size, 256, "Isolate cache must evict oldest entries at 256 cap");
+
+  // agent-259 (most recent) must still be a cache hit
+  const hitResp = await app.request(
+    "/api/agent-server/v1/users",
+    {
+      headers: {
+        Authorization: "Bearer shared-internal-tok",
+        "X-Agent-ID": "agent-259",
+      },
+    },
+    env,
+  );
+  assert.equal(hitResp.status, 200);
+  assert.equal(hitResp.headers.get("X-Edge-Cache"), "ISOLATE-HIT");
+  assert.equal(queryCount, 260);
+});

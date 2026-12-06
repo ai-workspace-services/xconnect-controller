@@ -557,6 +557,58 @@ export async function getEnrollmentSignedConfig(
   return { config: fullConfig, etag };
 }
 
+const GATEWAY_SIGNED_CONFIG_CTE_SQL = `
+WITH enr AS (
+  SELECT id, device_id, token_hash, issued_at, expires_at, consumed_at
+  FROM overlay_enrollment_sessions
+  WHERE token_hash = $1
+  LIMIT 1
+),
+dev AS (
+  SELECT d.*
+  FROM overlay_devices d
+  JOIN enr e ON d.id = e.device_id
+  LIMIT 1
+),
+net AS (
+  SELECT n.*
+  FROM overlay_networks n
+  JOIN dev d ON n.id = d.network_id
+  LIMIT 1
+),
+peers AS (
+  SELECT p.id, p.role, p.wireguard_public_key, p.wireguard_address
+  FROM overlay_devices p
+  JOIN net n ON p.network_id = n.id
+  WHERE p.status = 'active'
+  ORDER BY p.id ASC
+)
+SELECT json_build_object(
+  'enrollment', (SELECT row_to_json(enr) FROM enr),
+  'device', (SELECT row_to_json(dev) FROM dev),
+  'network', (SELECT row_to_json(net) FROM net),
+  'peers', COALESCE((SELECT json_agg(row_to_json(peers) ORDER BY peers.id ASC) FROM peers), '[]'::json)
+) AS payload`;
+
+interface GatewaySignedConfigCtePayload {
+  enrollment: EnrollmentRow | null;
+  device: DeviceRow | null;
+  network: NetworkRow | null;
+  peers: DeviceRow[];
+}
+
+function isGatewaySignedConfigCtePayload(raw: unknown): raw is GatewaySignedConfigCtePayload {
+  return (
+    raw !== null &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    "enrollment" in raw &&
+    "device" in raw &&
+    "network" in raw &&
+    Array.isArray((raw as GatewaySignedConfigCtePayload).peers)
+  );
+}
+
 export async function getGatewaySignedConfig(
   client: Client,
   signingCtx: SigningContext,
@@ -565,19 +617,69 @@ export async function getGatewaySignedConfig(
   v2: boolean,
   now = new Date(),
 ): Promise<{ config: GatewaySignedConfig; etag: string }> {
-  const { device, network } = await loadActiveEnrollment(client, rawToken, now);
-  if (device.status !== "active" || device.role !== ROLE_GATEWAY || device.id !== network.gateway_id) {
+  const tokenHash = await sha256Hex(rawToken);
+  let device: DeviceRow | undefined;
+  let network: NetworkRow | undefined;
+  let peerRows: DeviceRow[] | undefined;
+
+  try {
+    const res = await client.query<{ payload?: unknown }>(GATEWAY_SIGNED_CONFIG_CTE_SQL, [tokenHash]);
+    let rawPayload: unknown = res.rows?.[0]?.payload;
+    if (typeof rawPayload === "string") {
+      try {
+        rawPayload = JSON.parse(rawPayload);
+      } catch {
+        rawPayload = null;
+      }
+    }
+    if (isGatewaySignedConfigCtePayload(rawPayload)) {
+      const enrollment = rawPayload.enrollment;
+      if (
+        !enrollment ||
+        enrollment.consumed_at !== null ||
+        new Date(enrollment.expires_at).getTime() <= now.getTime()
+      ) {
+        throw ErrInvalidToken();
+      }
+      if (!rawPayload.device) {
+        throw ErrInvalidToken();
+      }
+      if (!rawPayload.network) {
+        throw ErrNotFound();
+      }
+      device = rawPayload.device;
+      network = rawPayload.network;
+      peerRows = rawPayload.peers;
+    }
+  } catch (err) {
+    if (err instanceof OverlayError) throw err;
+    const msg = (err as { message?: string })?.message ?? "";
+    const code = (err as { code?: string })?.code;
+    if (code !== "42P01" && !msg.includes("does not exist")) {
+      throw err;
+    }
+  }
+
+  if (!device || !network || !peerRows) {
+    const loaded = await loadActiveEnrollment(client, rawToken, now);
+    device = loaded.device;
+    network = loaded.network;
+    if (device.status !== "active" || device.role !== ROLE_GATEWAY || device.id !== network.gateway_id) {
+      throw ErrForbidden();
+    }
+    const peersRes = await client.query<DeviceRow>(
+      `SELECT id, role, wireguard_public_key, wireguard_address
+       FROM overlay_devices
+       WHERE network_id = $1 AND status = 'active'
+       ORDER BY id ASC`,
+      [network.id],
+    );
+    peerRows = peersRes.rows;
+  } else if (device.status !== "active" || device.role !== ROLE_GATEWAY || device.id !== network.gateway_id) {
     throw ErrForbidden();
   }
 
-  const peersRes = await client.query<DeviceRow>(
-    `SELECT id, role, wireguard_public_key, wireguard_address
-     FROM overlay_devices
-     WHERE network_id = $1 AND status = 'active'
-     ORDER BY id ASC`,
-    [network.id],
-  );
-  const peers: GatewayPeer[] = peersRes.rows
+  const peers: GatewayPeer[] = peerRows
     .filter((d) => d.role === ROLE_ONE)
     .map((d) => ({
       device_id: d.id,
