@@ -27,18 +27,28 @@ export interface EdgeCacheStore {
   put(request: Request | string, response: Response): Promise<void>;
 }
 
+export interface IsolateCacheEntry {
+  body: string;
+  etag: string;
+  freshUntil: number;
+  staleUntil: number;
+}
+
 export interface AgentServerDeps {
   withClient?: <T>(env: WorkerEnv, fn: (client: PgQueryExecutor) => Promise<T>) => Promise<T>;
   cacheStore?: EdgeCacheStore;
+  isolateCache?: Map<string, IsolateCacheEntry>;
   staticEd25519Keys?: Map<string, CryptoKey>;
   now?: () => Date;
 }
 
-const DEFAULT_AGENT_USERS_TTL_SEC = 15;
+const DEFAULT_AGENT_USERS_TTL_SEC = 60;
 const DEFAULT_STATUS_TTL_SEC = 5;
 const DEFAULT_NODES_TTL_SEC = 3600;
 const DEFAULT_STALE_NODES_TTL_SEC = 86400;
 const DEFAULT_SESSION_AUTH_CACHE_TTL_SEC = 300;
+const MAX_ISOLATE_CACHE_ENTRIES = 256;
+const defaultIsolateCache = new Map<string, IsolateCacheEntry>();
 const REGIONAL_HEARTBEAT_TTL_MS = 5 * 60_000;
 
 const ROUTING_POOL_MEDIA = "Media-Pool";
@@ -342,10 +352,28 @@ function scheduleBackground(c: Context<{ Bindings: WorkerEnv }>, promise: Promis
   return promise.then(() => {}).catch(() => {});
 }
 
+function touchIsolateCacheEntry(
+  cache: Map<string, IsolateCacheEntry>,
+  key: string,
+  entry: IsolateCacheEntry,
+): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else {
+    while (cache.size >= MAX_ISOLATE_CACHE_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, entry);
+}
+
 async function respondWithEdgeCache(
   c: Context<{ Bindings: WorkerEnv }>,
   opts: {
     cacheStore?: EdgeCacheStore;
+    isolateCache?: Map<string, IsolateCacheEntry>;
     kv?: KVNamespace;
     cacheKeyUrl: string;
     ttlSeconds: number;
@@ -359,18 +387,49 @@ async function respondWithEdgeCache(
   const cacheReq = new Request(opts.cacheKeyUrl, { method: "GET" });
   const nowMs = (opts.now ? opts.now() : new Date()).getTime();
   const staleSec = opts.staleSeconds ?? 0;
+  const isolateCache = opts.isolateCache ?? defaultIsolateCache;
+
+  let isolateEntry: IsolateCacheEntry | null = null;
+  if (opts.ttlSeconds > 0 || staleSec > 0) {
+    const existing = isolateCache.get(opts.cacheKeyUrl);
+    if (existing) {
+      if (nowMs >= existing.staleUntil) {
+        isolateCache.delete(opts.cacheKeyUrl);
+      } else {
+        isolateEntry = existing;
+        if (opts.ttlSeconds > 0 && nowMs < existing.freshUntil) {
+          touchIsolateCacheEntry(isolateCache, opts.cacheKeyUrl, existing);
+          c.header("ETag", existing.etag);
+          c.header("Cache-Control", opts.responseCacheControl);
+          c.header("X-Cache", "HIT");
+          c.header("X-Edge-Cache", "ISOLATE-HIT");
+          if (etagMatches(c.req.header("If-None-Match"), existing.etag)) {
+            return c.body(null, 304);
+          }
+          return c.body(existing.body, 200, { "Content-Type": opts.contentType });
+        }
+      }
+    }
+  }
 
   if (opts.cacheStore && opts.ttlSeconds > 0) {
     const hit = await opts.cacheStore.match(cacheReq);
     if (hit) {
       const etag = hit.headers.get("ETag") ?? (await computeETag(await hit.clone().text()));
+      const body = await hit.text();
+      touchIsolateCacheEntry(isolateCache, opts.cacheKeyUrl, {
+        body,
+        etag,
+        freshUntil: nowMs + opts.ttlSeconds * 1000,
+        staleUntil: nowMs + Math.max(opts.ttlSeconds, staleSec) * 1000,
+      });
       c.header("ETag", etag);
       c.header("Cache-Control", opts.responseCacheControl);
       c.header("X-Cache", "HIT");
+      c.header("X-Edge-Cache", "HIT");
       if (etagMatches(c.req.header("If-None-Match"), etag)) {
         return c.body(null, 304);
       }
-      const body = await hit.text();
       return c.body(body, 200, { "Content-Type": opts.contentType });
     }
   }
@@ -382,6 +441,12 @@ async function respondWithEdgeCache(
       if (raw && typeof raw.body === "string" && typeof raw.etag === "string") {
         kvEntry = raw;
         if (opts.ttlSeconds > 0 && nowMs < raw.freshUntil) {
+          touchIsolateCacheEntry(isolateCache, opts.cacheKeyUrl, {
+            body: raw.body,
+            etag: raw.etag,
+            freshUntil: raw.freshUntil,
+            staleUntil: raw.staleUntil,
+          });
           if (opts.cacheStore) {
             const remainingSec = Math.max(1, Math.floor((raw.freshUntil - nowMs) / 1000));
             await scheduleBackground(
@@ -402,6 +467,7 @@ async function respondWithEdgeCache(
           c.header("ETag", raw.etag);
           c.header("Cache-Control", opts.responseCacheControl);
           c.header("X-Cache", "HIT");
+          c.header("X-Edge-Cache", "HIT");
           if (etagMatches(c.req.header("If-None-Match"), raw.etag)) {
             return c.body(null, 304);
           }
@@ -418,18 +484,29 @@ async function respondWithEdgeCache(
     computed = await opts.compute();
   } catch (err) {
     const isClientAuthOrNotFound = err instanceof OverlayError && err.status < 500;
-    if (!isClientAuthOrNotFound && kvEntry && nowMs < kvEntry.staleUntil) {
-      c.header("ETag", kvEntry.etag);
+    const staleEntry = kvEntry ?? isolateEntry;
+    if (!isClientAuthOrNotFound && staleEntry && nowMs < staleEntry.staleUntil) {
+      c.header("ETag", staleEntry.etag);
       c.header("Cache-Control", opts.responseCacheControl);
       c.header("X-Cache", "STALE");
-      if (etagMatches(c.req.header("If-None-Match"), kvEntry.etag)) {
+      c.header("X-Edge-Cache", "STALE");
+      if (etagMatches(c.req.header("If-None-Match"), staleEntry.etag)) {
         return c.body(null, 304);
       }
-      return c.body(kvEntry.body, 200, { "Content-Type": opts.contentType });
+      return c.body(staleEntry.body, 200, { "Content-Type": opts.contentType });
     }
     throw err;
   }
   const etag = computed.etag || (await computeETag(computed.body));
+
+  if (opts.ttlSeconds > 0 || staleSec > 0) {
+    touchIsolateCacheEntry(isolateCache, opts.cacheKeyUrl, {
+      body: computed.body,
+      etag,
+      freshUntil: nowMs + opts.ttlSeconds * 1000,
+      staleUntil: nowMs + Math.max(opts.ttlSeconds, staleSec) * 1000,
+    });
+  }
 
   if (opts.cacheStore && opts.ttlSeconds > 0) {
     const toStore = new Response(computed.body, {
@@ -460,6 +537,7 @@ async function respondWithEdgeCache(
   c.header("ETag", etag);
   c.header("Cache-Control", opts.responseCacheControl);
   c.header("X-Cache", "MISS");
+  c.header("X-Edge-Cache", "MISS");
   if (etagMatches(c.req.header("If-None-Match"), etag)) {
     return c.body(null, 304);
   }
@@ -635,37 +713,43 @@ async function getUserById(client: PgQueryExecutor, userId: string): Promise<Use
   return rows[0] ? mapUserRow(rows[0]) : null;
 }
 
-async function listBlockedUserIds(client: PgQueryExecutor): Promise<Set<string>> {
-  const rows = await safeQuery<{ account_uuid: string }>(
-    client,
-    `SELECT account_uuid::text AS account_uuid
-     FROM account_quota_states
-     WHERE suspend_state = 'suspended' OR proxy_access_state = 'paused'`,
-  );
-  return new Set(rows.map((r) => String(r.account_uuid).trim()).filter(Boolean));
+function mapBlockedUserIds(rows: unknown[]): Set<string> {
+  const set = new Set<string>();
+  for (const r of rows) {
+    const raw =
+      typeof r === "string"
+        ? r
+        : r && typeof r === "object"
+          ? (r as { account_uuid?: unknown }).account_uuid
+          : "";
+    const id = String(raw ?? "").trim();
+    if (id) set.add(id);
+  }
+  return set;
 }
 
-async function listBlacklistedEmails(client: PgQueryExecutor): Promise<Set<string>> {
-  const rows = await safeQuery<{ email: string }>(client, `SELECT email FROM email_blacklist`);
-  return new Set(rows.map((r) => String(r.email ?? "").trim().toLowerCase()).filter(Boolean));
+function mapBlacklistedEmails(rows: unknown[]): Set<string> {
+  const set = new Set<string>();
+  for (const r of rows) {
+    const raw =
+      typeof r === "string"
+        ? r
+        : r && typeof r === "object"
+          ? (r as { email?: unknown }).email
+          : "";
+    const email = String(raw ?? "").trim().toLowerCase();
+    if (email) set.add(email);
+  }
+  return set;
 }
 
-async function listNetworkTeams(client: PgQueryExecutor): Promise<NetworkTeamRow[]> {
-  return safeQuery<NetworkTeamRow>(
-    client,
-    `SELECT id, name, member_limit, valid_from, valid_until, active FROM network_teams ORDER BY id`,
-  );
-}
-
-async function listNetworkMemberships(client: PgQueryExecutor): Promise<Map<string, NetworkMembership>> {
-  const rows = await safeQuery<{ user_id: string; team_id: string; dedicated_only: boolean }>(
-    client,
-    `SELECT user_uuid::text AS user_id, COALESCE(team_id, '') AS team_id, dedicated_only FROM network_team_members`,
-  );
+function mapNetworkMemberships(rows: Record<string, unknown>[]): Map<string, NetworkMembership> {
   const map = new Map<string, NetworkMembership>();
   for (const r of rows) {
-    map.set(String(r.user_id).trim(), {
-      userId: String(r.user_id).trim(),
+    const userId = String(r.user_id ?? "").trim();
+    if (!userId) continue;
+    map.set(userId, {
+      userId,
       teamId: String(r.team_id ?? "").trim(),
       dedicatedOnly: Boolean(r.dedicated_only),
       configured: true,
@@ -674,12 +758,7 @@ async function listNetworkMemberships(client: PgQueryExecutor): Promise<Map<stri
   return map;
 }
 
-async function listBillingProfiles(client: PgQueryExecutor): Promise<Map<string, BillingProfile>> {
-  const rows = await safeQuery<Record<string, unknown>>(
-    client,
-    `SELECT account_uuid::text AS account_uuid, package_name, included_quota_bytes, high_speed_quota_bytes
-     FROM account_billing_profiles`,
-  );
+function mapBillingProfiles(rows: Record<string, unknown>[]): Map<string, BillingProfile> {
   const map = new Map<string, BillingProfile>();
   for (const r of rows) {
     const id = String(r.account_uuid ?? "").trim();
@@ -693,16 +772,7 @@ async function listBillingProfiles(client: PgQueryExecutor): Promise<Map<string,
   return map;
 }
 
-async function listQuotaStates(client: PgQueryExecutor): Promise<Map<string, QuotaState>> {
-  const rows = await safeQuery<Record<string, unknown>>(
-    client,
-    `SELECT account_uuid::text AS account_uuid,
-            remaining_included_quota,
-            remaining_high_speed_quota,
-            suspend_state,
-            proxy_access_state
-     FROM account_quota_states`,
-  );
+function mapQuotaStates(rows: Record<string, unknown>[]): Map<string, QuotaState> {
   const map = new Map<string, QuotaState>();
   for (const r of rows) {
     const id = String(r.account_uuid ?? "").trim();
@@ -715,6 +785,206 @@ async function listQuotaStates(client: PgQueryExecutor): Promise<Map<string, Quo
     });
   }
   return map;
+}
+
+async function listBlockedUserIds(client: PgQueryExecutor): Promise<Set<string>> {
+  const rows = await safeQuery<{ account_uuid: string }>(
+    client,
+    `SELECT account_uuid::text AS account_uuid
+     FROM account_quota_states
+     WHERE suspend_state = 'suspended' OR proxy_access_state = 'paused'`,
+  );
+  return mapBlockedUserIds(rows);
+}
+
+async function listBlacklistedEmails(client: PgQueryExecutor): Promise<Set<string>> {
+  const rows = await safeQuery<{ email: string }>(client, `SELECT email FROM email_blacklist`);
+  return mapBlacklistedEmails(rows);
+}
+
+async function listNetworkTeams(client: PgQueryExecutor): Promise<NetworkTeamRow[]> {
+  return safeQuery<NetworkTeamRow>(
+    client,
+    `SELECT id, name, member_limit, valid_from, valid_until, active FROM network_teams ORDER BY id`,
+  );
+}
+
+async function listNetworkMemberships(client: PgQueryExecutor): Promise<Map<string, NetworkMembership>> {
+  const rows = await safeQuery<Record<string, unknown>>(
+    client,
+    `SELECT user_uuid::text AS user_id, COALESCE(team_id, '') AS team_id, dedicated_only FROM network_team_members`,
+  );
+  return mapNetworkMemberships(rows);
+}
+
+async function listBillingProfiles(client: PgQueryExecutor): Promise<Map<string, BillingProfile>> {
+  const rows = await safeQuery<Record<string, unknown>>(
+    client,
+    `SELECT account_uuid::text AS account_uuid, package_name, included_quota_bytes, high_speed_quota_bytes
+     FROM account_billing_profiles`,
+  );
+  return mapBillingProfiles(rows);
+}
+
+async function listQuotaStates(client: PgQueryExecutor): Promise<Map<string, QuotaState>> {
+  const rows = await safeQuery<Record<string, unknown>>(
+    client,
+    `SELECT account_uuid::text AS account_uuid,
+            remaining_included_quota,
+            remaining_high_speed_quota,
+            suspend_state,
+            proxy_access_state
+     FROM account_quota_states`,
+  );
+  return mapQuotaStates(rows);
+}
+
+const AGENT_USERS_DATASET_CTE_SQL = `
+WITH users_cte AS (
+  SELECT uuid::text AS id,
+         COALESCE(username, '') AS name,
+         COALESCE(email, '') AS email,
+         COALESCE(role, 'user') AS role,
+         COALESCE(groups, '[]'::jsonb) AS groups,
+         email_verified,
+         email_verified_at,
+         active,
+         COALESCE(proxy_uuid::text, '') AS proxy_uuid,
+         proxy_uuid_expires_at,
+         subscription_valid_from,
+         subscription_valid_until,
+         archived_at,
+         created_at,
+         updated_at
+  FROM users
+  ORDER BY created_at ASC
+),
+blacklist_cte AS (
+  SELECT email
+  FROM email_blacklist
+),
+teams_cte AS (
+  SELECT id, name, member_limit, valid_from, valid_until, active
+  FROM network_teams
+  ORDER BY id
+),
+memberships_cte AS (
+  SELECT user_uuid::text AS user_id,
+         COALESCE(team_id, '') AS team_id,
+         dedicated_only
+  FROM network_team_members
+),
+billing_cte AS (
+  SELECT account_uuid::text AS account_uuid,
+         package_name,
+         included_quota_bytes,
+         high_speed_quota_bytes
+  FROM account_billing_profiles
+),
+quota_cte AS (
+  SELECT account_uuid::text AS account_uuid,
+         remaining_included_quota,
+         remaining_high_speed_quota,
+         suspend_state,
+         proxy_access_state
+  FROM account_quota_states
+)
+SELECT json_build_object(
+  'users', COALESCE((SELECT json_agg(row_to_json(users_cte) ORDER BY users_cte.created_at ASC) FROM users_cte), '[]'::json),
+  'blocked_user_ids', COALESCE((SELECT json_agg(quota_cte.account_uuid) FROM quota_cte WHERE quota_cte.suspend_state = 'suspended' OR quota_cte.proxy_access_state = 'paused'), '[]'::json),
+  'blacklisted_emails', COALESCE((SELECT json_agg(blacklist_cte.email) FROM blacklist_cte), '[]'::json),
+  'teams', COALESCE((SELECT json_agg(row_to_json(teams_cte) ORDER BY teams_cte.id) FROM teams_cte), '[]'::json),
+  'memberships', COALESCE((SELECT json_agg(row_to_json(memberships_cte)) FROM memberships_cte), '[]'::json),
+  'billing_profiles', COALESCE((SELECT json_agg(row_to_json(billing_cte)) FROM billing_cte), '[]'::json),
+  'quota_states', COALESCE((SELECT json_agg(row_to_json(quota_cte)) FROM quota_cte), '[]'::json)
+) AS payload`;
+
+interface AgentUsersCtePayload {
+  users: Record<string, unknown>[];
+  blocked_user_ids?: unknown[];
+  blacklisted_emails?: unknown[];
+  teams?: NetworkTeamRow[];
+  memberships?: Record<string, unknown>[];
+  billing_profiles?: Record<string, unknown>[];
+  quota_states?: Record<string, unknown>[];
+}
+
+interface AgentUsersDataset {
+  users: UserRow[];
+  blockedIds: Set<string>;
+  blacklistedEmails: Set<string>;
+  teams: NetworkTeamRow[];
+  memberships: Map<string, NetworkMembership>;
+  billingProfiles: Map<string, BillingProfile>;
+  quotaStates: Map<string, QuotaState>;
+}
+
+function isAgentUsersCtePayload(raw: unknown): raw is AgentUsersCtePayload {
+  return (
+    Boolean(raw) &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    Array.isArray((raw as AgentUsersCtePayload).users)
+  );
+}
+
+async function loadAgentUsersDataset(client: PgQueryExecutor): Promise<AgentUsersDataset> {
+  try {
+    const res = await client.query<{ payload?: unknown }>(AGENT_USERS_DATASET_CTE_SQL);
+    let rawPayload: unknown = res.rows?.[0]?.payload;
+    if (typeof rawPayload === "string") {
+      try {
+        rawPayload = JSON.parse(rawPayload);
+      } catch {
+        rawPayload = null;
+      }
+    }
+    if (isAgentUsersCtePayload(rawPayload)) {
+      return {
+        users: rawPayload.users.map(mapUserRow),
+        blockedIds: mapBlockedUserIds(
+          Array.isArray(rawPayload.blocked_user_ids) ? rawPayload.blocked_user_ids : [],
+        ),
+        blacklistedEmails: mapBlacklistedEmails(
+          Array.isArray(rawPayload.blacklisted_emails) ? rawPayload.blacklisted_emails : [],
+        ),
+        teams: Array.isArray(rawPayload.teams) ? rawPayload.teams : [],
+        memberships: mapNetworkMemberships(
+          Array.isArray(rawPayload.memberships) ? rawPayload.memberships : [],
+        ),
+        billingProfiles: mapBillingProfiles(
+          Array.isArray(rawPayload.billing_profiles) ? rawPayload.billing_profiles : [],
+        ),
+        quotaStates: mapQuotaStates(
+          Array.isArray(rawPayload.quota_states) ? rawPayload.quota_states : [],
+        ),
+      };
+    }
+  } catch (err) {
+    if (!isUndefinedTableError(err)) {
+      throw err;
+    }
+  }
+
+  const [users, blockedIds, blacklistedEmails, teams, memberships, billingProfiles, quotaStates] =
+    await Promise.all([
+      listUsers(client),
+      listBlockedUserIds(client),
+      listBlacklistedEmails(client),
+      listNetworkTeams(client),
+      listNetworkMemberships(client),
+      listBillingProfiles(client),
+      listQuotaStates(client),
+    ]);
+  return {
+    users,
+    blockedIds,
+    blacklistedEmails,
+    teams,
+    memberships,
+    billingProfiles,
+    quotaStates,
+  };
 }
 
 async function listTeamAgentEnrollments(client: PgQueryExecutor): Promise<Map<string, TeamAgentEnrollment>> {
@@ -2229,8 +2499,10 @@ export async function handleGetAgentStatus(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    isolateCache: deps.isolateCache,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
+    now: () => (deps.now ? deps.now() : new Date()),
     contentType: "application/json; charset=utf-8",
     responseCacheControl: "private, no-store",
     compute: async () => {
@@ -2430,23 +2702,25 @@ export async function handleListAgentUsers(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    isolateCache: deps.isolateCache,
+    kv: c.env.XCONNECT_CACHE_KV,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
+    now: () => (deps.now ? deps.now() : new Date()),
     contentType: "application/json; charset=utf-8",
     responseCacheControl: "no-store",
     compute: async () => {
       const now = deps.now ? deps.now() : new Date();
       const resp = await withClient(c.env, async (client) => {
-        const [users, blockedIds, blacklistedEmails, teams, memberships, billingProfiles, quotaStates] =
-          await Promise.all([
-            listUsers(client),
-            listBlockedUserIds(client),
-            listBlacklistedEmails(client),
-            listNetworkTeams(client),
-            listNetworkMemberships(client),
-            listBillingProfiles(client),
-            listQuotaStates(client),
-          ]);
+        const {
+          users,
+          blockedIds,
+          blacklistedEmails,
+          teams,
+          memberships,
+          billingProfiles,
+          quotaStates,
+        } = await loadAgentUsersDataset(client);
 
         const routingPolicy = routingPolicyForScope(scope);
         const dualGateEnabled = parseBoolEnv(c.env.DUAL_BUCKET_PRO_GATE_ENABLED);
@@ -2576,6 +2850,7 @@ export async function handleListAgentNodes(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    isolateCache: deps.isolateCache,
     kv: c.env.XCONNECT_CACHE_KV,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
@@ -2626,6 +2901,7 @@ export async function handleGetSubscription(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    isolateCache: deps.isolateCache,
     kv: c.env.XCONNECT_CACHE_KV,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
@@ -2683,6 +2959,7 @@ export async function handleSyncConfig(
 
   return respondWithEdgeCache(c, {
     cacheStore,
+    isolateCache: deps.isolateCache,
     kv: c.env.XCONNECT_CACHE_KV,
     cacheKeyUrl,
     ttlSeconds: ttlSec,
