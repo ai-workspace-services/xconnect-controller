@@ -790,6 +790,11 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
       assert.equal(otherPath.status, 200);
       assert.equal(otherPath.headers.get("X-XConnect-Fallback"), null);
 
+      const legacyPath = await app.request("/api/agent/nodes?connection_profiles=1", { headers }, env);
+      assert.equal(legacyPath.status, 200);
+      assert.equal(legacyPath.headers.get("X-XConnect-Fallback"), null);
+      assert.equal(await legacyPath.text(), standardBody);
+
       dbDown = true;
       await assertGoFallback(standardETag);
 

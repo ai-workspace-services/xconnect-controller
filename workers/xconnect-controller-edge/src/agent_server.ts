@@ -2841,7 +2841,7 @@ export async function handleListAgentNodes(
   deps: AgentServerDeps,
 ): Promise<Response> {
   const profileValues = new URL(c.req.url).searchParams.getAll("connection_profiles");
-  if (profileValues.length === 1 && profileValues[0] === "1") {
+  if (c.req.path === "/api/agent-server/v1/nodes" && profileValues.length === 1 && profileValues[0] === "1") {
     // Fluxgate retries the original GET at Go, which authenticates the request
     // and checks the whitelist. Managed requests bypass every Worker cache.
     c.header("X-XConnect-Fallback", "origin-go");
