@@ -2845,6 +2845,8 @@ export async function handleListAgentNodes(
   const cacheStore = resolveCacheStore(deps);
   const userId = await authenticateJWTAllowQuery(c, deps);
 
+  // The public Worker serves standard node discovery for every query string.
+  // Portal requests managed connection profiles from the Go controller directly.
   const ttlSec = parseDurationSeconds(c.env.XCONNECT_AGENT_NODES_CACHE_TTL, DEFAULT_NODES_TTL_SEC);
   const cacheKeyUrl = `https://cache.xconnect.internal/api/agent-server/v1/nodes?user=${encodeURIComponent(userId)}`;
 

@@ -650,7 +650,7 @@ test("Worker Form B: authenticates opaque public.sessions tokens via Bearer and 
   assert.equal(suspendedResp.status, 403);
 });
 
-test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outage", async () => {
+test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outage without managed profiles", async (t) => {
   let now = new Date("2026-11-29T00:00:00Z");
   let dbDown = false;
   const userId = "c77c9f3a-5d63-4b99-9c3a-9dfeb6d57da4";
@@ -682,8 +682,8 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
     ],
     agents: [
       {
-        id: "jp-xconnect-01.svc.plus",
-        name: "jp-xconnect-01.svc.plus",
+        id: "jp-xconnect-05.svc.plus",
+        name: "jp-xconnect-05.svc.plus",
         groups: ["internal", "resource:plus"],
         healthy: true,
         last_heartbeat: "2026-11-29T00:00:00Z",
@@ -693,7 +693,7 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
       },
     ],
     healthSnapshots: [
-      { node_id: "jp-xconnect-01.svc.plus", region: "jp", pricing_group: "plus", healthy: true, sampled_at: "2026-11-29T00:00:00Z" },
+      { node_id: "jp-xconnect-05.svc.plus", region: "jp", pricing_group: "plus", healthy: true, sampled_at: "2026-11-29T00:00:00Z" },
     ],
     billingProfiles: [{ account_uuid: userId, package_name: "whitelist", included_quota_bytes: 30 * 1024 ** 3 }],
     quotaStates: [
@@ -715,37 +715,56 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
     queries: [],
   };
   const mockPg = createMockPg(state);
-  const app = createApp({
-    withClient: async (_env, fn) => {
-      if (dbDown) throw new Error("Simulated Hyperdrive outage");
-      return fn(mockPg as never);
-    },
-    now: () => now,
-  });
-  const env = {
-    HYPERDRIVE: { connectionString: "postgres://mock" },
-    XCONNECT_CACHE_KV: mockKv,
-    XCONNECT_AGENT_NODES_CACHE_TTL: "3600",
-  } as unknown as WorkerEnv;
+  const nodePath = "/api/agent-server/v1/nodes";
+  const headers = { Authorization: "Bearer kv-opaque-session" };
 
-  // 1. Initial MISS populates KV
-  const r1 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
-  assert.equal(r1.status, 200);
-  assert.equal(r1.headers.get("X-Cache"), "MISS");
-  assert.equal(((await r1.json()) as unknown[]).length, 1);
+  for (const [first, second] of [
+    [nodePath, nodePath + "?connection_profiles=1"],
+    [nodePath + "?connection_profiles=1", nodePath],
+  ]) {
+    await t.test(first === nodePath ? "legacy first" : "opt-in first", async () => {
+      now = new Date("2026-11-29T00:00:00Z");
+      dbDown = false;
+      kvMap.clear();
+      const app = createApp({
+        withClient: async (_env, fn) => {
+          if (dbDown) throw new Error("Simulated Hyperdrive outage");
+          return fn(mockPg as never);
+        },
+        now: () => now,
+      });
+      const env = {
+        HYPERDRIVE: { connectionString: "postgres://mock" },
+        XCONNECT_CACHE_KV: mockKv,
+        XCONNECT_AGENT_NODES_CACHE_TTL: "3600",
+      } as unknown as WorkerEnv;
 
-  // 2. Subsequent request within 1h hits KV even with DB down (auth cached + nodes cached)
-  dbDown = true;
-  const r2 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
-  assert.equal(r2.status, 200);
-  assert.equal(r2.headers.get("X-Cache"), "HIT");
 
-  // 3. After 1h fresh TTL expires (within 24h stale window), DB outage serves X-Cache: STALE
-  now = new Date("2026-11-29T02:00:00Z");
-  const r3 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
-  assert.equal(r3.status, 200);
-  assert.equal(r3.headers.get("X-Cache"), "STALE");
-  assert.equal(((await r3.json()) as unknown[]).length, 1);
+      const fresh = await app.request(first, { headers }, env);
+      assert.equal(fresh.status, 200);
+      assert.equal(fresh.headers.get("X-Cache"), "MISS");
+      assert.equal(fresh.headers.get("Cache-Control"), "private, no-store");
+      const standardBody = await fresh.text();
+      const nodes = JSON.parse(standardBody) as Record<string, unknown>[];
+      assert.equal(nodes.length, 1);
+      assert.equal(nodes[0].address, "jp-xconnect-05.svc.plus");
+      assert.equal(Object.hasOwn(nodes[0], "connection_profiles"), false);
+
+      dbDown = true;
+      const hit = await app.request(second, { headers }, env);
+      assert.equal(hit.status, 200);
+      assert.equal(hit.headers.get("X-Cache"), "HIT");
+      assert.equal(await hit.text(), standardBody);
+
+      now = new Date("2026-11-29T02:00:00Z");
+      for (const requestPath of [first, second]) {
+        const stale = await app.request(requestPath, { headers }, env);
+        assert.equal(stale.status, 200);
+        assert.equal(stale.headers.get("X-Cache"), "STALE");
+        assert.equal(await stale.text(), standardBody);
+      }
+    });
+  }
 });
 
 test("Worker P0/P1: /api/agent-server/v1/users consolidates 7 queries into 1 CTE, uses 60s default TTL, isolate cache, and KV", async () => {
