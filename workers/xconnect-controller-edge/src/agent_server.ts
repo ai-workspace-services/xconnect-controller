@@ -2840,13 +2840,26 @@ export async function handleListAgentNodes(
   c: Context<{ Bindings: WorkerEnv }>,
   deps: AgentServerDeps,
 ): Promise<Response> {
+  const profileValues = new URL(c.req.url).searchParams.getAll("connection_profiles");
+  if (profileValues.length === 1 && profileValues[0] === "1") {
+    // Fluxgate retries the original GET at Go, which authenticates the request
+    // and checks the whitelist. Managed requests bypass every Worker cache.
+    c.header("X-XConnect-Fallback", "origin-go");
+    c.header("Cache-Control", "private, no-store");
+    return c.json(
+      {
+        error: "connection_profiles_require_origin_go",
+        message: "Managed connection profiles are available through the XConnect controller origin",
+        fallback: "origin-go",
+      },
+      501,
+    );
+  }
   const withClient = deps.withClient;
   if (!withClient) throw new Error("withClient dependency required");
   const cacheStore = resolveCacheStore(deps);
   const userId = await authenticateJWTAllowQuery(c, deps);
 
-  // The public Worker serves standard node discovery for every query string.
-  // Portal requests managed connection profiles from the Go controller directly.
   const ttlSec = parseDurationSeconds(c.env.XCONNECT_AGENT_NODES_CACHE_TTL, DEFAULT_NODES_TTL_SEC);
   const cacheKeyUrl = `https://cache.xconnect.internal/api/agent-server/v1/nodes?user=${encodeURIComponent(userId)}`;
 

@@ -13,6 +13,10 @@ npm test
 ## Contract Parity Requirement
 Any changes to canonical `SignedConfig` / `GatewaySignedConfig` signing bytes, `Ed25519` signature generation, or `PolicyArtifact` SHA-256 digests **must** pass the shared vectors in `../../contracts/xconnect-overlay-v1/golden-vectors.json`.
 
+## Node discovery
+
+The public `accounts.svc.plus` route serves standard node discovery from the Worker. Requests to `GET /api/agent-server/v1/nodes?connection_profiles=1` with exactly one opt-in value receive a `501` response with `X-XConnect-Fallback: origin-go` from the Worker. Fluxgate retries the original GET at the Go controller, where account authorization and the managed JP05 whitelist are evaluated. Direct `workers.dev` requests receive the fallback response. Managed requests bypass Worker caches.
+
 ## Cloudflare Hyperdrive Deployment
 
 ```bash

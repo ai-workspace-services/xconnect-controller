@@ -90,10 +90,12 @@ function createMockPg(state: MockDBState): PgQueryExecutor {
 
 class MemoryEdgeCache implements EdgeCacheStore {
   private readonly store = new Map<string, Response>();
+  public matches = 0;
   public hits = 0;
   public puts = 0;
 
   async match(request: Request | string): Promise<Response | undefined> {
+    this.matches++;
     const key = typeof request === "string" ? request : request.url;
     const hit = this.store.get(key);
     if (!hit) return undefined;
@@ -105,6 +107,10 @@ class MemoryEdgeCache implements EdgeCacheStore {
     const key = typeof request === "string" ? request : request.url;
     this.puts++;
     this.store.set(key, response.clone());
+  }
+
+  clear(): void {
+    this.store.clear();
   }
 }
 
@@ -650,18 +656,22 @@ test("Worker Form B: authenticates opaque public.sessions tokens via Bearer and 
   assert.equal(suspendedResp.status, 403);
 });
 
-test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outage without managed profiles", async (t) => {
+test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outage while managed profiles bypass Worker caches", async (t) => {
   let now = new Date("2026-11-29T00:00:00Z");
   let dbDown = false;
   const userId = "c77c9f3a-5d63-4b99-9c3a-9dfeb6d57da4";
   const kvMap = new Map<string, string>();
+  let kvReads = 0;
+  let kvWrites = 0;
   const mockKv = {
     get: async (key: string, type?: string) => {
+      kvReads++;
       const val = kvMap.get(key) ?? null;
       if (val === null) return null;
       return type === "json" ? JSON.parse(val) : val;
     },
     put: async (key: string, value: string) => {
+      kvWrites++;
       kvMap.set(key, value);
     },
   };
@@ -718,15 +728,14 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
   const nodePath = "/api/agent-server/v1/nodes";
   const headers = { Authorization: "Bearer kv-opaque-session" };
 
-  for (const [first, second] of [
-    [nodePath, nodePath + "?connection_profiles=1"],
-    [nodePath + "?connection_profiles=1", nodePath],
-  ]) {
-    await t.test(first === nodePath ? "legacy first" : "opt-in first", async () => {
+  for (const optInFirst of [false, true]) {
+    await t.test(optInFirst ? "opt-in first" : "legacy first", async () => {
       now = new Date("2026-11-29T00:00:00Z");
       dbDown = false;
       kvMap.clear();
+      const cacheStore = new MemoryEdgeCache();
       const app = createApp({
+        cacheStore,
         withClient: async (_env, fn) => {
           if (dbDown) throw new Error("Simulated Hyperdrive outage");
           return fn(mockPg as never);
@@ -739,30 +748,71 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
         XCONNECT_AGENT_NODES_CACHE_TTL: "3600",
       } as unknown as WorkerEnv;
 
+      const assertGoFallback = async (legacyETag?: string) => {
+        const snapshot = [state.queries.length, kvReads, kvWrites, cacheStore.matches, cacheStore.puts];
+        const advancedHeaders = { ...headers, ...(legacyETag && { "If-None-Match": legacyETag }) };
+        const result = await app.request(
+          nodePath + "?connection_profiles=1",
+          { headers: advancedHeaders },
+          env,
+        );
+        assert.equal(result.status, 501);
+        assert.equal(result.headers.get("X-XConnect-Fallback"), "origin-go");
+        assert.equal(result.headers.get("X-Cache"), null);
+        assert.equal(result.headers.get("Cache-Control"), "private, no-store");
+        const body = (await result.json()) as { error: string };
+        assert.equal(body.error, "connection_profiles_require_origin_go");
+        assert.deepEqual(
+          [state.queries.length, kvReads, kvWrites, cacheStore.matches, cacheStore.puts],
+          snapshot,
+        );
+      };
 
-      const fresh = await app.request(first, { headers }, env);
+      if (optInFirst) await assertGoFallback();
+
+      const fresh = await app.request(nodePath, { headers }, env);
       assert.equal(fresh.status, 200);
       assert.equal(fresh.headers.get("X-Cache"), "MISS");
       assert.equal(fresh.headers.get("Cache-Control"), "private, no-store");
+      const standardETag = fresh.headers.get("ETag");
+      assert.ok(standardETag);
       const standardBody = await fresh.text();
       const nodes = JSON.parse(standardBody) as Record<string, unknown>[];
       assert.equal(nodes.length, 1);
       assert.equal(nodes[0].address, "jp-xconnect-05.svc.plus");
       assert.equal(Object.hasOwn(nodes[0], "connection_profiles"), false);
 
+      const unauthorized = await app.request(nodePath, {}, env);
+      assert.equal(unauthorized.status, 401);
+      assert.equal(unauthorized.headers.get("X-XConnect-Fallback"), null);
+
+      const otherPath = await app.request("/healthz?connection_profiles=1", { headers }, env);
+      assert.equal(otherPath.status, 200);
+      assert.equal(otherPath.headers.get("X-XConnect-Fallback"), null);
+
       dbDown = true;
-      const hit = await app.request(second, { headers }, env);
-      assert.equal(hit.status, 200);
-      assert.equal(hit.headers.get("X-Cache"), "HIT");
-      assert.equal(await hit.text(), standardBody);
+      await assertGoFallback(standardETag);
+
+      for (const suffix of [
+        "",
+        "?connection_profiles=0",
+        "?connection_profiles=true",
+        "?connection_profiles=1&connection_profiles=1",
+      ]) {
+        const hit = await app.request(nodePath + suffix, { headers }, env);
+        assert.equal(hit.status, 200);
+        assert.equal(hit.headers.get("X-Cache"), "HIT");
+        assert.equal(hit.headers.get("X-XConnect-Fallback"), null);
+        assert.equal(await hit.text(), standardBody);
+      }
 
       now = new Date("2026-11-29T02:00:00Z");
-      for (const requestPath of [first, second]) {
-        const stale = await app.request(requestPath, { headers }, env);
-        assert.equal(stale.status, 200);
-        assert.equal(stale.headers.get("X-Cache"), "STALE");
-        assert.equal(await stale.text(), standardBody);
-      }
+      cacheStore.clear(); // The real Cache API expires the fresh entry.
+      await assertGoFallback();
+      const stale = await app.request(nodePath, { headers }, env);
+      assert.equal(stale.status, 200);
+      assert.equal(stale.headers.get("X-Cache"), "STALE");
+      assert.equal(await stale.text(), standardBody);
     });
   }
 });
