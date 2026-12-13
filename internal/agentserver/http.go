@@ -60,6 +60,8 @@ type VlessNode struct {
 	URISchemeXHTTP          string   `json:"uri_scheme_xhttp,omitempty"`
 	URISchemeTCP            string   `json:"uri_scheme_tcp,omitempty"`
 	HighSpeedQuotaExhausted bool     `json:"highSpeedQuotaExhausted,omitempty"`
+
+	ConnectionProfiles []vlessConnectionProfile `json:"connection_profiles,omitempty"`
 }
 
 type nodeHeartbeatRequest struct {
@@ -615,12 +617,34 @@ func (s *Service) persistNodeHeartbeat(c *gin.Context, nodeID string, req nodeHe
 
 // ListAgentNodes handles GET /api/agent-server/v1/nodes and GET /api/agent/nodes.
 func (s *Service) ListAgentNodes(c *gin.Context) {
-	resolved, ok := s.resolveUserNodes(c)
+	profileValues := c.QueryArray("connection_profiles")
+	includeProfiles := s.vlessConnectionProfilesFile != "" &&
+		c.FullPath() == "/api/agent-server/v1/nodes" &&
+		len(profileValues) == 1 && profileValues[0] == "1"
+
+	var profiles []vlessConnectionProfile
+	if includeProfiles {
+		profiles = readVlessConnectionProfiles(s.vlessConnectionProfilesFile)
+	}
+	resolved, ok := s.resolveUserNodes(c, profiles)
 	if !ok {
 		return
 	}
+	nodes := resolved.nodes
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, resolved.nodes)
+	if includeProfiles {
+		c.Header("Cache-Control", "private, no-store")
+	}
+	if relevant := resolved.matchingProfiles(profiles); len(relevant) > 0 {
+		// Never mutate a node list that backs standard discovery.
+		nodes = append([]VlessNode(nil), nodes...)
+		for i := range nodes {
+			if canonicalProfileHost(nodes[i].Address) == vlessConnectionProfileHost {
+				nodes[i].ConnectionProfiles = relevant
+			}
+		}
+	}
+	c.JSON(http.StatusOK, nodes)
 }
 
 // GetSubscription handles GET /api/auth/sync/subscription, /api/auth/sync/subscription/:format, and /api/agent-server/v1/subscription.
@@ -635,7 +659,7 @@ func (s *Service) GetSubscription(c *gin.Context) {
 		return
 	}
 
-	resolved, ok := s.resolveUserNodes(c)
+	resolved, ok := s.resolveUserNodes(c, nil)
 	if !ok {
 		return
 	}
@@ -1056,7 +1080,7 @@ func (s *Service) resolveAuthenticatedUser(c *gin.Context) (*User, bool) {
 	return user, true
 }
 
-func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
+func (s *Service) resolveUserNodes(c *gin.Context, profiles []vlessConnectionProfile) (*userNodesContext, bool) {
 	userID := strings.TrimSpace(auth.GetUserID(c))
 	if userID == "" || userID == "system" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "session_token_required", "message": "authentication is required"})
@@ -1067,7 +1091,9 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 		s.nodesCacheMu.RLock()
 		entry, ok := s.nodesCache[userID]
 		s.nodesCacheMu.RUnlock()
-		if ok && now.Before(entry.freshUntil) && entry.resolved != nil {
+		// A possible grant requires fresh account and node eligibility.
+		if ok && now.Before(entry.freshUntil) && entry.resolved != nil &&
+			len(entry.resolved.matchingProfiles(profiles)) == 0 {
 			c.Header("X-Cache", "HIT")
 			return entry.resolved, true
 		}
@@ -1080,7 +1106,8 @@ func (s *Service) resolveUserNodes(c *gin.Context) (*userNodesContext, bool) {
 		s.nodesCacheMu.RLock()
 		entry, ok := s.nodesCache[userID]
 		s.nodesCacheMu.RUnlock()
-		if ok && now.Before(entry.staleUntil) && entry.resolved != nil {
+		if ok && now.Before(entry.staleUntil) && entry.resolved != nil &&
+			len(entry.resolved.matchingProfiles(profiles)) == 0 {
 			c.Header("X-Cache", "STALE")
 			return entry.resolved, true
 		}

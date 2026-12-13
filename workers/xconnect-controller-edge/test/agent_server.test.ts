@@ -90,10 +90,12 @@ function createMockPg(state: MockDBState): PgQueryExecutor {
 
 class MemoryEdgeCache implements EdgeCacheStore {
   private readonly store = new Map<string, Response>();
+  public matches = 0;
   public hits = 0;
   public puts = 0;
 
   async match(request: Request | string): Promise<Response | undefined> {
+    this.matches++;
     const key = typeof request === "string" ? request : request.url;
     const hit = this.store.get(key);
     if (!hit) return undefined;
@@ -105,6 +107,10 @@ class MemoryEdgeCache implements EdgeCacheStore {
     const key = typeof request === "string" ? request : request.url;
     this.puts++;
     this.store.set(key, response.clone());
+  }
+
+  clear(): void {
+    this.store.clear();
   }
 }
 
@@ -650,18 +656,22 @@ test("Worker Form B: authenticates opaque public.sessions tokens via Bearer and 
   assert.equal(suspendedResp.status, 403);
 });
 
-test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outage", async () => {
+test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outage while managed profiles bypass Worker caches", async (t) => {
   let now = new Date("2026-11-29T00:00:00Z");
   let dbDown = false;
   const userId = "c77c9f3a-5d63-4b99-9c3a-9dfeb6d57da4";
   const kvMap = new Map<string, string>();
+  let kvReads = 0;
+  let kvWrites = 0;
   const mockKv = {
     get: async (key: string, type?: string) => {
+      kvReads++;
       const val = kvMap.get(key) ?? null;
       if (val === null) return null;
       return type === "json" ? JSON.parse(val) : val;
     },
     put: async (key: string, value: string) => {
+      kvWrites++;
       kvMap.set(key, value);
     },
   };
@@ -682,8 +692,8 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
     ],
     agents: [
       {
-        id: "jp-xconnect-01.svc.plus",
-        name: "jp-xconnect-01.svc.plus",
+        id: "jp-xconnect-05.svc.plus",
+        name: "jp-xconnect-05.svc.plus",
         groups: ["internal", "resource:plus"],
         healthy: true,
         last_heartbeat: "2026-11-29T00:00:00Z",
@@ -693,7 +703,7 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
       },
     ],
     healthSnapshots: [
-      { node_id: "jp-xconnect-01.svc.plus", region: "jp", pricing_group: "plus", healthy: true, sampled_at: "2026-11-29T00:00:00Z" },
+      { node_id: "jp-xconnect-05.svc.plus", region: "jp", pricing_group: "plus", healthy: true, sampled_at: "2026-11-29T00:00:00Z" },
     ],
     billingProfiles: [{ account_uuid: userId, package_name: "whitelist", included_quota_bytes: 30 * 1024 ** 3 }],
     quotaStates: [
@@ -715,37 +725,101 @@ test("Worker Form B: KV L2 cache serves fresh HIT and STALE snapshot on DB outag
     queries: [],
   };
   const mockPg = createMockPg(state);
-  const app = createApp({
-    withClient: async (_env, fn) => {
-      if (dbDown) throw new Error("Simulated Hyperdrive outage");
-      return fn(mockPg as never);
-    },
-    now: () => now,
-  });
-  const env = {
-    HYPERDRIVE: { connectionString: "postgres://mock" },
-    XCONNECT_CACHE_KV: mockKv,
-    XCONNECT_AGENT_NODES_CACHE_TTL: "3600",
-  } as unknown as WorkerEnv;
+  const nodePath = "/api/agent-server/v1/nodes";
+  const headers = { Authorization: "Bearer kv-opaque-session" };
 
-  // 1. Initial MISS populates KV
-  const r1 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
-  assert.equal(r1.status, 200);
-  assert.equal(r1.headers.get("X-Cache"), "MISS");
-  assert.equal(((await r1.json()) as unknown[]).length, 1);
+  for (const optInFirst of [false, true]) {
+    await t.test(optInFirst ? "opt-in first" : "legacy first", async () => {
+      now = new Date("2026-11-29T00:00:00Z");
+      dbDown = false;
+      kvMap.clear();
+      const cacheStore = new MemoryEdgeCache();
+      const app = createApp({
+        cacheStore,
+        withClient: async (_env, fn) => {
+          if (dbDown) throw new Error("Simulated Hyperdrive outage");
+          return fn(mockPg as never);
+        },
+        now: () => now,
+      });
+      const env = {
+        HYPERDRIVE: { connectionString: "postgres://mock" },
+        XCONNECT_CACHE_KV: mockKv,
+        XCONNECT_AGENT_NODES_CACHE_TTL: "3600",
+      } as unknown as WorkerEnv;
 
-  // 2. Subsequent request within 1h hits KV even with DB down (auth cached + nodes cached)
-  dbDown = true;
-  const r2 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
-  assert.equal(r2.status, 200);
-  assert.equal(r2.headers.get("X-Cache"), "HIT");
+      const assertGoFallback = async (legacyETag?: string) => {
+        const snapshot = [state.queries.length, kvReads, kvWrites, cacheStore.matches, cacheStore.puts];
+        const advancedHeaders = { ...headers, ...(legacyETag && { "If-None-Match": legacyETag }) };
+        const result = await app.request(
+          nodePath + "?connection_profiles=1",
+          { headers: advancedHeaders },
+          env,
+        );
+        assert.equal(result.status, 501);
+        assert.equal(result.headers.get("X-XConnect-Fallback"), "origin-go");
+        assert.equal(result.headers.get("X-Cache"), null);
+        assert.equal(result.headers.get("Cache-Control"), "private, no-store");
+        const body = (await result.json()) as { error: string };
+        assert.equal(body.error, "connection_profiles_require_origin_go");
+        assert.deepEqual(
+          [state.queries.length, kvReads, kvWrites, cacheStore.matches, cacheStore.puts],
+          snapshot,
+        );
+      };
 
-  // 3. After 1h fresh TTL expires (within 24h stale window), DB outage serves X-Cache: STALE
-  now = new Date("2026-11-29T02:00:00Z");
-  const r3 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer kv-opaque-session" } }, env);
-  assert.equal(r3.status, 200);
-  assert.equal(r3.headers.get("X-Cache"), "STALE");
-  assert.equal(((await r3.json()) as unknown[]).length, 1);
+      if (optInFirst) await assertGoFallback();
+
+      const fresh = await app.request(nodePath, { headers }, env);
+      assert.equal(fresh.status, 200);
+      assert.equal(fresh.headers.get("X-Cache"), "MISS");
+      assert.equal(fresh.headers.get("Cache-Control"), "private, no-store");
+      const standardETag = fresh.headers.get("ETag");
+      assert.ok(standardETag);
+      const standardBody = await fresh.text();
+      const nodes = JSON.parse(standardBody) as Record<string, unknown>[];
+      assert.equal(nodes.length, 1);
+      assert.equal(nodes[0].address, "jp-xconnect-05.svc.plus");
+      assert.equal(Object.hasOwn(nodes[0], "connection_profiles"), false);
+
+      const unauthorized = await app.request(nodePath, {}, env);
+      assert.equal(unauthorized.status, 401);
+      assert.equal(unauthorized.headers.get("X-XConnect-Fallback"), null);
+
+      const otherPath = await app.request("/healthz?connection_profiles=1", { headers }, env);
+      assert.equal(otherPath.status, 200);
+      assert.equal(otherPath.headers.get("X-XConnect-Fallback"), null);
+
+      const legacyPath = await app.request("/api/agent/nodes?connection_profiles=1", { headers }, env);
+      assert.equal(legacyPath.status, 200);
+      assert.equal(legacyPath.headers.get("X-XConnect-Fallback"), null);
+      assert.equal(await legacyPath.text(), standardBody);
+
+      dbDown = true;
+      await assertGoFallback(standardETag);
+
+      for (const suffix of [
+        "",
+        "?connection_profiles=0",
+        "?connection_profiles=true",
+        "?connection_profiles=1&connection_profiles=1",
+      ]) {
+        const hit = await app.request(nodePath + suffix, { headers }, env);
+        assert.equal(hit.status, 200);
+        assert.equal(hit.headers.get("X-Cache"), "HIT");
+        assert.equal(hit.headers.get("X-XConnect-Fallback"), null);
+        assert.equal(await hit.text(), standardBody);
+      }
+
+      now = new Date("2026-11-29T02:00:00Z");
+      cacheStore.clear(); // The real Cache API expires the fresh entry.
+      await assertGoFallback();
+      const stale = await app.request(nodePath, { headers }, env);
+      assert.equal(stale.status, 200);
+      assert.equal(stale.headers.get("X-Cache"), "STALE");
+      assert.equal(await stale.text(), standardBody);
+    });
+  }
 });
 
 test("Worker P0/P1: /api/agent-server/v1/users consolidates 7 queries into 1 CTE, uses 60s default TTL, isolate cache, and KV", async () => {
