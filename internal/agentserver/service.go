@@ -37,6 +37,8 @@ type ServiceConfig struct {
 	PublicURL          string
 	RoutingPolicy      RoutingPolicyConfig
 	Clock              func() time.Time
+
+	VlessConnectionProfilesFile string
 }
 
 // ResolveAgentUsersCacheTTL reads XCONNECT_AGENT_USERS_CACHE_TTL (default 15s, "0" disables).
@@ -88,6 +90,8 @@ func ServiceConfigFromEnv() ServiceConfig {
 		PublicURL:          strings.TrimSpace(os.Getenv("PUBLIC_URL")),
 		RoutingPolicy:      policy,
 		Clock:              func() time.Time { return time.Now().UTC() },
+
+		VlessConnectionProfilesFile: strings.TrimSpace(os.Getenv("XRAY_CONNECTION_PROFILES_FILE")),
 	}
 }
 
@@ -115,6 +119,8 @@ type Service struct {
 	publicURL          string
 	routingPolicy      RoutingPolicyConfig
 	clock              func() time.Time
+
+	vlessConnectionProfilesFile string
 
 	cacheMu         sync.Mutex
 	agentUsersCache map[string]cachedAgentUsersEntry
@@ -146,6 +152,8 @@ func NewService(st Store, registry *Registry, verifier *auth.Verifier, cfg Servi
 		clock:              cfg.Clock,
 		agentUsersCache:    make(map[string]cachedAgentUsersEntry),
 		nodesCache:         make(map[string]cachedUserNodesEntry),
+
+		vlessConnectionProfilesFile: strings.TrimSpace(cfg.VlessConnectionProfilesFile),
 	}
 }
 
